@@ -1,400 +1,42 @@
-import * as C from './india-core.mjs';
-import * as db from './db.mjs';
-import { qrSvg } from './qr.mjs';
-import { effectiveNow } from './licence.mjs';
-import { razorpay, keyMode, maskKey, validSecret } from './upi-gateway.mjs';
-import { phonepeEdc, validEdcCreds } from './phonepe-edc.mjs';
-import { matchAlert, ALERT_APPS } from './pay-alerts.mjs';
-import { createMetal } from './metal-ui.mjs';
-import { createSync } from './sync-ui.mjs';
-import { planAllows, planActive, PAID_FEATURES } from './sync-core.mjs';
-import { initNumpad, dockNumpad } from './numpad.mjs';
-import { mountCalc, sideCalc } from './calc.mjs';
-import { DEFAULT_SHOP_TYPE, APP_VERSION, UPDATE_URL, UPDATE_DOWNLOADS, ONLY_SHOP_TYPE, DEMO_SHOP, REQUIRE_ACTIVATION } from './build-config.mjs';
-import { readManifest, isNewer } from './update-core.mjs';
-
-/* ================= state ================= */
-const S = {
-  settings: null, plan: null, products: [], departments: [], bars: [], grades: [], barSeq: 0, customers: [], sales: [], creditNotes: [], khata: [], dayClose: [],
-  counters: {}, cart: newCart(), held: [], page: 'bill', cat: 'All', q: '', lang: 'en',
-  itemsFilter: '', khataFilter: '', range: null
-};
-function newCart() { return { lines: [], customerId: null, placeOfSupply: null, billDiscountPaise: 0 }; }
-const uid = () => crypto.randomUUID();
-const $ = (sel, root = document) => root.querySelector(sel);
-const esc = v => C.cleanText(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const money = C.money;
-// Metal-cutting shop type (grades, bars and offcuts, cut planner) and the Miracle / Excel import live in metal-ui.mjs.
-const Metal = createMetal({ S, $, esc, C, db, uid, money, modal: (...a) => modal(...a), toast: (...a) => toast(...a), confirmBox: (...a) => confirmBox(...a), qrSvg,
-  rateOptions: (...a) => rateOptions(...a), printDoc: (...a) => printDoc(...a), itemsTabs: () => itemsTabs(), bindItemsTabs: p => bindItemsTabs(p),
-  saveCart: () => saveCart(), renderCart: () => renderCart(), barPrefix: () => Sync.barPrefix(), can: k => can(k), blocked: () => blockedByLock(), lastPrice: id => lastPrice(id), calc: (box, key, m) => { if (m) sideCalc(m, box, { key, openPopup: () => { const pm = modal('Calculator', '<div id="popCalc"></div><p class="hint">Tap a number box first, then open this and press “Put in”.</p>'); mountCalc($('#popCalc', pm), { key, scope: m, big: true }); } }); }, dockPad: (box, scope) => (padOn() ? dockNumpad(box, scope) : null),
-  go: page => go(page),
-  refresh: () => { if (S.page === 'items') renderItems(); else if (S.page === 'inventory') Metal.renderInventory($('#page-inventory')); else if (S.page === 'bill') renderBill(); else if (S.page === 'home') renderHome(); } });
-const isMetal = () => Metal.isMetal();   // shop type is metal AND the plan (if any) has not switched metal mode off
-// Sync between a shop's devices through the sync server (encrypted on the device; see sync-core.mjs).
-const Sync = createSync({ S, $, esc, db, modal: (...a) => modal(...a), toast: (...a) => toast(...a), confirmBox: (...a) => confirmBox(...a), lockTag: () => lockTag(), requirePro: (...a) => requirePro(...a),
-  reload: () => reloadShared(), afterDeviceChange: () => { ownBarSeq(); }, roleFields: () => roleFields(), readRole: m => readRole(m), saveStaff: (id, rec) => saveStaff(id, rec),
-  planChanged: async () => { if (!S.settings) return; await refreshGateway().catch(() => {}); applyChrome(); if ($('#modalRoot').children.length) S.staleView = true; else go(S.page); } });
-
-/* ================= i18n (short UI labels; please have a native speaker review) ================= */
-const T = {
-  en: { 'nav.home': 'Home', 'nav.more': 'More', todaySales: "Today's sales", toCollect: 'To collect (udhaar)', lowStock: 'Low stock', keypad: 'Keypad', youGet: 'You will get', advance: 'Advance', bills: 'bills', recent: 'Recent receipts', namaste: 'Namaste',
-    'nav.bill': 'Bill', 'nav.khata': 'Khata', 'nav.receipts': 'Receipts', 'nav.items': 'Items', 'nav.inventory': 'Inventory', 'nav.jobs': 'Work list', 'nav.reports': 'Reports', 'nav.settings': 'Settings',
-    search: 'Search item or scan barcode', pay: 'Pay', hold: 'Hold', clear: 'Clear', customer: 'Customer', walkin: 'Walk-in customer',
-    cash: 'Cash', upi: 'UPI', card: 'Card', udhaar: 'Udhaar', total: 'Total', received: 'Payment received', newBill: 'New bill',
-    print: 'Print', whatsapp: 'WhatsApp', addItem: 'Add item', receive: 'Receive payment', remind: 'Send reminder', remindShort: 'Remind', today: 'Today',
-    custom: 'Custom item', empty: 'Tap an item or scan a barcode to start the bill.' },
-  hi: { 'nav.home': 'होम', 'nav.more': 'और', todaySales: 'आज की बिक्री', toCollect: 'लेना है (उधार)', lowStock: 'कम स्टॉक', keypad: 'कीपैड', youGet: 'आपको मिलेंगे', advance: 'एडवांस', bills: 'बिल', recent: 'हाल की रसीदें', namaste: 'नमस्ते',
-    'nav.bill': 'बिल', 'nav.khata': 'खाता', 'nav.receipts': 'रसीदें', 'nav.items': 'सामान', 'nav.inventory': 'स्टॉक माल', 'nav.reports': 'रिपोर्ट', 'nav.settings': 'सेटिंग',
-    search: 'सामान खोजें या बारकोड स्कैन करें', pay: 'भुगतान', hold: 'होल्ड', clear: 'साफ़ करें', customer: 'ग्राहक', walkin: 'आम ग्राहक',
-    cash: 'नकद', upi: 'UPI', card: 'कार्ड', udhaar: 'उधार', total: 'कुल', received: 'भुगतान मिल गया', newBill: 'नया बिल',
-    print: 'प्रिंट', whatsapp: 'व्हाट्सऐप', addItem: 'सामान जोड़ें', receive: 'भुगतान लें', remind: 'याद दिलाएँ', remindShort: 'याद दिलाएँ', today: 'आज',
-    custom: 'अन्य सामान', empty: 'बिल शुरू करने के लिए सामान चुनें या बारकोड स्कैन करें।' },
-  gu: { 'nav.home': 'હોમ', 'nav.more': 'વધુ', todaySales: 'આજનું વેચાણ', toCollect: 'લેવાના બાકી (ઉધાર)', lowStock: 'ઓછો સ્ટોક', keypad: 'કીપેડ', youGet: 'તમને મળશે', advance: 'એડવાન્સ', bills: 'બિલ', recent: 'તાજેતરની રસીદો', namaste: 'નમસ્તે',
-    'nav.bill': 'બિલ', 'nav.khata': 'ખાતું', 'nav.receipts': 'રસીદો', 'nav.items': 'માલ', 'nav.inventory': 'સ્ટોક માલ', 'nav.reports': 'રિપોર્ટ', 'nav.settings': 'સેટિંગ',
-    search: 'માલ શોધો અથવા બારકોડ સ્કેન કરો', pay: 'ચુકવણી', hold: 'હોલ્ડ', clear: 'સાફ કરો', customer: 'ગ્રાહક', walkin: 'સામાન્ય ગ્રાહક',
-    cash: 'રોકડ', upi: 'UPI', card: 'કાર્ડ', udhaar: 'ઉધાર', total: 'કુલ', received: 'ચુકવણી મળી ગઈ', newBill: 'નવું બિલ',
-    print: 'પ્રિન્ટ', whatsapp: 'વોટ્સએપ', addItem: 'માલ ઉમેરો', receive: 'ચુકવણી લો', remind: 'યાદ અપાવો', remindShort: 'યાદ અપાવો', today: 'આજે',
-    custom: 'અન્ય માલ', empty: 'બિલ શરૂ કરવા માલ પસંદ કરો અથવા બારકોડ સ્કેન કરો.' }
-};
-// A metal shop says "Credit"; a kirana shop says khata / udhaar. (English wording only.)
-const METAL_EN = { 'nav.khata': 'Credit', udhaar: 'Credit', toCollect: 'To collect (credit)' };
-const metalWords = () => !!S.settings && isMetal();
-const t = k => (metalWords() && !T[S.lang]?.[k] || metalWords() && (S.lang || 'en') === 'en' ? METAL_EN[k] : undefined) ?? T[S.lang]?.[k] ?? T.en[k] ?? k;
-const W = () => metalWords() ? { Khata: 'Credit', khata: 'credit account', Udhaar: 'Credit', udhaar: 'credit' } : { Khata: 'Khata', khata: 'khata', Udhaar: 'Udhaar', udhaar: 'udhaar' };
-const payName = m => (m === 'udhaar' && metalWords() ? 'Credit' : C.PAY_MODES[m]);
-const refundName = r => (r === 'Khata' && metalWords() ? 'Credit account' : r);
-const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
-const MODE_LABEL = m => ({ cash: t('cash'), upi: t('upi'), card: t('card'), udhaar: t('udhaar') }[m] || m);
-
-/* ================= ui helpers ================= */
-let toastTimer;
-function toast(msg) { const el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2600); }
-function modal(title, body, foot = '', { wide = false, onClose } = {}) {
-  const root = $('#modalRoot');
-  const wrap = document.createElement('div');
-  wrap.className = 'backdrop';
-  wrap.innerHTML = `<div class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-    <div class="modal-head"><h2>${esc(title)}</h2><button class="x" data-close aria-label="Close">×</button></div>
-    <div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div>`;
-  // wrap.guard (optional, async): return false to keep the popup open (e.g. a payment QR is live)
-  wrap.addEventListener('click', async e => { if (e.target === wrap || e.target.closest('[data-close]')) { if (wrap.guard && !(await wrap.guard())) return; close(); } });
-  function close() { wrap.remove(); onClose?.(); if (S.staleView && !root.children.length && S.settings) { S.staleView = false; if (S.page !== 'settings') go(S.page); } }
-  wrap.close = close;
-  root.appendChild(wrap);
-  setTimeout(() => wrap.querySelector('[autofocus]')?.focus(), 30);
-  return wrap;
-}
-function confirmBox(title, text, okLabel = 'OK', danger = false) {
-  return new Promise(res => {
-    const m = modal(title, `<p>${esc(text)}</p>`, `<button class="btn ghost" data-close>Cancel</button><button class="btn ${danger ? 'bad' : 'pri'}" id="cfOk">${esc(okLabel)}</button>`, { onClose: () => res(false) });
-    $('#cfOk', m).onclick = () => { m.remove(); res(true); };
-  });
-}
-/* ---------- native (Android/iOS app) bridges; plain browser fallbacks ---------- */
-const NATIVE = !!window.Capacitor?.isNativePlatform?.();
-const DESKTOP = location.protocol === 'app:';
-const MAC = DESKTOP && window.desktopApp?.platform === 'darwin';   // the Windows / Mac installed program (desktop/main.js)
-// iPhone or iPad in Safari (an iPad says it is a Mac, so touch points tell them apart). There the app is installed with Share → Add to Home Screen.
-const IOS = !NATIVE && !DESKTOP && (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
-const plugin = name => window.Capacitor?.Plugins?.[name];
-function openExternal(url) {
-  // Inside the app, navigating to an outside URL hands it to Android (opens WhatsApp / UPI app).
-  if (NATIVE) location.href = url; else window.open(url, '_blank', 'noopener');
-}
-/* ---------- UPI auto-confirm: secure key storage, native HTTP, payment announcement ---------- */
-// Dev-only fallbacks so the flow can be tried in a desktop browser on localhost with a mock gateway.
-const DEV_LOCAL = !NATIVE && ['localhost', '127.0.0.1'].includes(location.hostname);
-const secure = {
-  available: () => (NATIVE && !!plugin('ShopDevice')) || DEV_LOCAL,
-  async get(name) { if (NATIVE && plugin('ShopDevice')) return (await plugin('ShopDevice').secureGet({ name })).value ?? null; return DEV_LOCAL ? sessionStorage.getItem('dev-secure-' + name) : null; },
-  async set(name, value) { if (NATIVE && plugin('ShopDevice')) return plugin('ShopDevice').secureSet({ name, value }); if (DEV_LOCAL) sessionStorage.setItem('dev-secure-' + name, value); },
-  async remove(name) { if (NATIVE && plugin('ShopDevice')) return plugin('ShopDevice').secureRemove({ name }); if (DEV_LOCAL) sessionStorage.removeItem('dev-secure-' + name); }
-};
-function gatewayHttp() {
-  const H = plugin('CapacitorHttp');
-  if (NATIVE && H) return req => H.request({ ...req, connectTimeout: 10000, readTimeout: 15000 });
-  return DEV_LOCAL && typeof window.__gatewayHttp === 'function' ? window.__gatewayHttp : null;
-}
-async function refreshGateway() {
-  S.gw = null; S.gwInfo = null; S.edc = null; S.edcInfo = null;
-  try {
-    const raw = await secure.get('phonepe'); const http = gatewayHttp();
-    if (raw) { const c = JSON.parse(raw); if (validEdcCreds(c)) { S.edcInfo = { env: c.env, terminal: '••••' + c.terminalId.slice(-4) }; if (http) S.edc = phonepeEdc({ ...c, http }); } }
-  } catch { S.edc = null; }
-  try {
-    const raw = await secure.get('razorpay'); const http = gatewayHttp();
-    if (!raw) return;
-    const { keyId, keySecret } = JSON.parse(raw);
-    S.gwInfo = { mode: keyMode(keyId), keyMasked: maskKey(keyId) };
-    if (http) S.gw = razorpay({ keyId, keySecret, http });
-  } catch { S.gw = null; }
-}
-const useGateway = () => can('gateway') && !!S.gw;
-const onDevice = () => ['device', 'phonepe'].includes(S.settings.payDevice); // the QR is on shop hardware, not the phone
-const useEdc = () => can('edc') && !!S.edc && S.settings.payDevice === 'phonepe';
-/** Download the QR picture from Razorpay and turn it into a data: URL (only real images, max 2 MB). */
-async function fetchQrImage(url) {
-  const res = await gatewayHttp()({ method: 'GET', url, responseType: 'blob' });
-  const type = String(Object.entries(res.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '').split(';')[0].trim().toLowerCase();
-  const data = String(res.data || '');
-  if (res.status !== 200 || !/^image\/(png|jpeg|webp|svg\+xml)$/.test(type) || data.length > 2.8e6 || !/^[A-Za-z0-9+/=\s]+$/.test(data)) throw new Error('QR picture could not be loaded');
-  return `data:${type};base64,${data.replace(/\s/g, '')}`;
-}
-let audioCtx;
-function unlockAudio() { try { audioCtx ??= new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch {} }
-function chime() {
-  try {
-    unlockAudio(); const t0 = audioCtx.currentTime;
-    [[880, 0], [1320, 0.18]].forEach(([f, d]) => { const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.frequency.value = f; o.type = 'sine';
-      g.gain.setValueAtTime(0.0001, t0 + d); g.gain.exponentialRampToValueAtTime(0.5, t0 + d + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.6);
-      o.connect(g).connect(audioCtx.destination); o.start(t0 + d); o.stop(t0 + d + 0.65); });
-  } catch {}
-}
-function paymentWords(amountPaise, lang) {
-  const r = Math.floor(amountPaise / 100), p = amountPaise % 100;
-  if (lang === 'hi') return `${r} रुपये${p ? ` ${p} पैसे` : ''} प्राप्त हुए`;
-  if (lang === 'gu') return `${r} રૂપિયા${p ? ` ${p} પૈસા` : ''} મળ્યા`;
-  return `Received ${r} rupees${p ? ` ${p} paise` : ''}`;
-}
-function announcePayment(amountPaise) {
-  chime(); try { navigator.vibrate?.([120, 80, 120]); } catch {}
-  const text = paymentWords(amountPaise, S.lang);
-  setTimeout(() => {
-    if (NATIVE && plugin('ShopDevice')) plugin('ShopDevice').speak({ text, lang: S.lang }).catch(() => {});
-    else try { const u = new SpeechSynthesisUtterance(text); u.lang = { hi: 'hi-IN', gu: 'gu-IN' }[S.lang] || 'en-IN'; speechSynthesis.speak(u); } catch {}
-  }, 700);
-}
-const usedPaymentIds = () => new Set(S.sales.flatMap(x => x.payments || []).filter(p => p.gateway).map(p => p.ref));
-/* ---------- free UPI auto-confirm from payment-app alerts (Google Pay / PhonePe / Paytm for Business) ---------- */
-const alertsPlugin = () => (NATIVE ? plugin('PaymentAlerts') : null) || (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? window.__payAlerts : null);
-const useAlerts = () => !!(S.settings?.payAlerts && can('alerts') && alertsPlugin());
-/**
- * Watch for an alert of exactly amountPaise that arrives after now. Calls onPaid(match) once.
- * Returns stop(). Polls every 1.5 s and also reacts to the instant 'alert' event.
- */
-function watchAlerts(amountPaise, onPaid, onState) {
-  const pl = alertsPlugin(); if (!pl) return () => {};
-  const since = Date.now(); let stopped = false, handle = null;
-  const check = async () => {
-    if (stopped) return;
-    try {
-      const { alerts } = await pl.recent({ since: since - 5000 });
-      const hit = matchAlert(alerts, amountPaise, since, usedPaymentIds());
-      if (hit && !stopped) { stopped = true; handle?.remove?.(); onPaid(hit); }
-    } catch {}
-  };
-  pl.status?.().then(st => { if (!stopped) onState?.(st); if (st && st.enabled && !st.connected) pl.rebind?.(); }).catch(() => {});
-  Promise.resolve(pl.addListener?.('alert', () => check())).then(h => { handle = h; if (stopped) h?.remove?.(); }).catch(() => {});
-  const timer = setInterval(check, 1500); check();
-  return () => { stopped = true; clearInterval(timer); handle?.remove?.(); };
-}
-async function nativeShareFile(name, data, { base64 = false, text = '' } = {}) {
-  const fs = plugin('Filesystem'), share = plugin('Share');
-  const w = await fs.writeFile({ path: name, data, directory: 'CACHE', ...(base64 ? {} : { encoding: 'utf8' }) });
-  await share.share({ title: name, text: text || undefined, files: [w.uri], dialogTitle: 'Share' });
-}
-function blobToBase64(blob) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); }); }
-async function download(name, text, type = 'text/csv') {
-  if (NATIVE) { try { await nativeShareFile(name, text); } catch (e) { if (!/cancel/i.test(e.message)) toast('Could not save file: ' + e.message); } return; }
-  const blob = new Blob([text], { type });
-  const file = new File([blob], name, { type });
-  if (navigator.canShare?.({ files: [file] }) && matchMedia('(pointer:coarse)').matches) {
-    navigator.share({ files: [file], title: name }).catch(() => {});
-    return;
-  }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-}
-function stateOptions(sel) { return Object.entries(C.STATES).map(([c, n]) => `<option value="${c}"${c === sel ? ' selected' : ''}>${c} – ${esc(n)}</option>`).join(''); }
-function rateOptions(sel) { return C.GST_RATES.map(r => `<option value="${r}"${Number(sel) === r ? ' selected' : ''}>${r}%</option>`).join(''); }
-function unitOptions(sel) { return Object.entries(C.UQC).map(([c, n]) => `<option value="${c}"${c === sel ? ' selected' : ''}>${c} – ${n}</option>`).join(''); }
-const unitShort = u => ({ KGS: 'kg', GMS: 'g', LTR: 'L', MLT: 'ml', MTR: 'm', PCS: 'pc', NOS: 'no', PAC: 'pack', BOX: 'box', DOZ: 'dozen', BTL: 'btl', SET: 'set', PRS: 'pair', BAG: 'bag' }[u] || esc(String(u || '').toLowerCase()));
-const fmtQty = (q, u) => `${Number((Number(q) || 0).toFixed(3))} ${unitShort(u)}`;
-const customerById = id => S.customers.find(c => c.id === id);
-const balanceOf = id => C.khataBalance(S.khata, id);
-
-/* ================= subscription features (set per shop by the provider; no prices or purchase links inside the app — Play policy) ================= */
-// Licence keys were retired in 1.2.0: paid features now come only from the shop's subscription plan, which arrives through
-// "Sync devices & subscription" in Settings (connect once with the invite code from the provider).
-/** A clock that cannot simply be wound back to stretch a plan: never earlier than a day before the latest time this device has seen. */
-async function refreshClock() {
-  const maxSeen = Math.max(await db.kvGet('maxSeen', 0), S.sales[0]?.at || 0);
-  S.licenceNow = effectiveNow(Date.now(), maxSeen);
-  if (Date.now() > maxSeen) await db.kvSet('maxSeen', Date.now());
-}
-const FEATURE_LABEL = { sync: 'Sync between phone, tablet and PC', gateway: 'UPI auto-confirm with sound (Razorpay)', edc: 'PhonePe card machine link', alerts: 'UPI auto-confirm from payment app alerts',
-  gstr1: 'GSTR-1 files for your CA', register: 'Sales register (CSV)', reports: 'Monthly and custom-date reports', csv: 'Item list import / export (CSV)', metal: 'Metal cutting mode', miracle: 'Import from Miracle / Excel' };
-const featureKey = label => Object.keys(FEATURE_LABEL).find(k => FEATURE_LABEL[k] === label || label.startsWith(FEATURE_LABEL[k]));
-const planNow = () => Math.max(Date.now(), S.licenceNow || 0);
-/* ---------- owner and staff devices ----------
-   A device that joined as "Employee" keeps a role id. What it may open is chosen by the owner (when adding the device, and later in
-   Settings → Staff devices) and travels with the shop's settings. By default a staff device sees only the Work list: what was sold and
-   what to cut on each bill, with no customer, no prices and no shop name. This is a screen-level separation for honest staff, not a
-   lock against someone who can take the device apart: every device of a shop holds the shop's key. */
-const STAFF_PERMS = [['bill', 'Make bills and open receipts (shows prices, customers and the shop name)'], ['customers', 'Credit page: customer names, phone numbers and dues'],
-  ['stock', 'Inventory and receiving material'], ['items', 'Items and rates'], ['reports', 'Home and Reports (sales totals)']];
-const isStaff = () => !!S.role;
-const cleanStaff = r => (r && typeof r === 'object' ? { name: String(r.name || '').slice(0, 40), perms: Object.fromEntries(STAFF_PERMS.map(([k]) => [k, r.perms?.[k] === true])) } : null);
-const staffRec = () => cleanStaff(S.settings?.staff?.[S.role?.id]);
-const allow = k => !isStaff() || staffRec()?.perms[k] === true;
-const PAGE_PERM = { home: 'reports', reports: 'reports', bill: 'bill', receipts: 'bill', khata: 'customers', inventory: 'stock', items: 'items' };
-const pageAllowed = page => (!isStaff() ? page !== 'jobs' : page === 'jobs' || page === 'more' || (page in PAGE_PERM && allow(PAGE_PERM[page])));
-const staffList = () => Object.entries(S.settings?.staff && typeof S.settings.staff === 'object' ? S.settings.staff : {}).filter(([id]) => /^[0-9a-f]{16}$/.test(id)).map(([id, r]) => [id, cleanStaff(r)]).filter(([, r]) => r);
-async function saveStaff(id, rec) {
-  const staff = Object.fromEntries(staffList()); staff[id] = cleanStaff(rec);
-  S.settings = { ...S.settings, staff }; await db.kvSet('settings', S.settings);
-}
-const permChecks = perms => STAFF_PERMS.map(([k, label]) => `<label class="row" style="color:var(--ink)"><input type="checkbox" data-perm="${k}"${perms?.[k] ? ' checked' : ''} style="width:auto;min-height:auto"> ${esc(label)}</label>`).join('');
-const roleFields = () => `<label>Who will use the new device?<select id="rlWho"><option value="staff">An employee (limited)</option><option value="owner">The owner (everything)</option></select></label>
+import*as p from"./india-core.mjs";import*as A from"./db.mjs";import{qrSvg as Oe}from"./qr.mjs";import{effectiveNow as Ca}from"./licence.mjs";import{razorpay as Dt,keyMode as xt,maskKey as Aa,validSecret as Ia}from"./upi-gateway.mjs";import{phonepeEdc as Ot,validEdcCreds as qt}from"./phonepe-edc.mjs";import{matchAlert as Na,ALERT_APPS as Ra}from"./pay-alerts.mjs";import{createMetal as La}from"./metal-ui.mjs";import{createSync as Ma}from"./sync-ui.mjs";import{planAllows as Ea,planActive as qe,PAID_FEATURES as Gt}from"./sync-core.mjs";import{initNumpad as Da,dockNumpad as xa}from"./numpad.mjs";import{mountCalc as Xe,sideCalc as Oa}from"./calc.mjs";import{DEFAULT_SHOP_TYPE as Bt,APP_VERSION as Ce,UPDATE_URL as qa,UPDATE_DOWNLOADS as Ga,ONLY_SHOP_TYPE as Ba,DEMO_SHOP as Ua,REQUIRE_ACTIVATION as Ha}from"./build-config.mjs";import{readManifest as et,isNewer as ja}from"./update-core.mjs";const a={settings:null,plan:null,products:[],departments:[],bars:[],grades:[],barSeq:0,customers:[],sales:[],creditNotes:[],khata:[],dayClose:[],counters:{},cart:ce(),held:[],page:"bill",cat:"All",q:"",lang:"en",itemsFilter:"",khataFilter:"",range:null};function ce(){return{lines:[],customerId:null,placeOfSupply:null,billDiscountPaise:0}}const U=()=>crypto.randomUUID(),r=(e,t=document)=>t.querySelector(e),d=e=>p.cleanText(e).replace(/[&<>"']/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[t]),v=p.money,L=La({S:a,$:r,esc:d,C:p,db:A,uid:U,money:v,modal:(...e)=>R(...e),toast:(...e)=>w(...e),confirmBox:(...e)=>J(...e),qrSvg:Oe,rateOptions:(...e)=>Be(...e),printDoc:(...e)=>At(...e),itemsTabs:()=>Ke(),bindItemsTabs:e=>Ye(e),saveCart:()=>W(),renderCart:()=>Q(),barPrefix:()=>H.barPrefix(),can:e=>K(e),blocked:()=>ht(),lastPrice:e=>St(e),calc:(e,t,i)=>{i&&Oa(i,e,{key:t,openPopup:()=>{const s=R("Calculator",'<div id="popCalc"></div><p class="hint">Tap a number box first, then open this and press “Put in”.</p>');Xe(r("#popCalc",s),{key:t,scope:i,big:!0})}})},dockPad:(e,t)=>Pa()?xa(e,t):null,go:e=>B(e),refresh:()=>{a.page==="items"?X():a.page==="inventory"?L.renderInventory(r("#page-inventory")):a.page==="bill"?Ee():a.page==="home"&&yt()}}),E=()=>L.isMetal(),H=Ma({S:a,$:r,esc:d,db:A,modal:(...e)=>R(...e),toast:(...e)=>w(...e),confirmBox:(...e)=>J(...e),lockTag:()=>se(),requirePro:(...e)=>re(...e),reload:()=>ss(),afterDeviceChange:()=>{Jt()},roleFields:()=>Za(),readRole:e=>Ja(e),saveStaff:(e,t)=>zt(e,t),planChanged:async()=>{a.settings&&(await $e().catch(()=>{}),ve(),r("#modalRoot").children.length?a.staleView=!0:B(a.page))}}),tt={en:{"nav.home":"Home","nav.more":"More",todaySales:"Today's sales",toCollect:"To collect (udhaar)",lowStock:"Low stock",keypad:"Keypad",youGet:"You will get",advance:"Advance",bills:"bills",recent:"Recent receipts",namaste:"Namaste","nav.bill":"Bill","nav.khata":"Khata","nav.receipts":"Receipts","nav.items":"Items","nav.inventory":"Inventory","nav.jobs":"Work list","nav.reports":"Reports","nav.settings":"Settings",search:"Search item or scan barcode",pay:"Pay",hold:"Hold",clear:"Clear",customer:"Customer",walkin:"Walk-in customer",cash:"Cash",upi:"UPI",card:"Card",udhaar:"Udhaar",total:"Total",received:"Payment received",newBill:"New bill",print:"Print",whatsapp:"WhatsApp",addItem:"Add item",receive:"Receive payment",remind:"Send reminder",remindShort:"Remind",today:"Today",custom:"Custom item",empty:"Tap an item or scan a barcode to start the bill."},hi:{"nav.home":"होम","nav.more":"और",todaySales:"आज की बिक्री",toCollect:"लेना है (उधार)",lowStock:"कम स्टॉक",keypad:"कीपैड",youGet:"आपको मिलेंगे",advance:"एडवांस",bills:"बिल",recent:"हाल की रसीदें",namaste:"नमस्ते","nav.bill":"बिल","nav.khata":"खाता","nav.receipts":"रसीदें","nav.items":"सामान","nav.inventory":"स्टॉक माल","nav.reports":"रिपोर्ट","nav.settings":"सेटिंग",search:"सामान खोजें या बारकोड स्कैन करें",pay:"भुगतान",hold:"होल्ड",clear:"साफ़ करें",customer:"ग्राहक",walkin:"आम ग्राहक",cash:"नकद",upi:"UPI",card:"कार्ड",udhaar:"उधार",total:"कुल",received:"भुगतान मिल गया",newBill:"नया बिल",print:"प्रिंट",whatsapp:"व्हाट्सऐप",addItem:"सामान जोड़ें",receive:"भुगतान लें",remind:"याद दिलाएँ",remindShort:"याद दिलाएँ",today:"आज",custom:"अन्य सामान",empty:"बिल शुरू करने के लिए सामान चुनें या बारकोड स्कैन करें।"},gu:{"nav.home":"હોમ","nav.more":"વધુ",todaySales:"આજનું વેચાણ",toCollect:"લેવાના બાકી (ઉધાર)",lowStock:"ઓછો સ્ટોક",keypad:"કીપેડ",youGet:"તમને મળશે",advance:"એડવાન્સ",bills:"બિલ",recent:"તાજેતરની રસીદો",namaste:"નમસ્તે","nav.bill":"બિલ","nav.khata":"ખાતું","nav.receipts":"રસીદો","nav.items":"માલ","nav.inventory":"સ્ટોક માલ","nav.reports":"રિપોર્ટ","nav.settings":"સેટિંગ",search:"માલ શોધો અથવા બારકોડ સ્કેન કરો",pay:"ચુકવણી",hold:"હોલ્ડ",clear:"સાફ કરો",customer:"ગ્રાહક",walkin:"સામાન્ય ગ્રાહક",cash:"રોકડ",upi:"UPI",card:"કાર્ડ",udhaar:"ઉધાર",total:"કુલ",received:"ચુકવણી મળી ગઈ",newBill:"નવું બિલ",print:"પ્રિન્ટ",whatsapp:"વોટ્સએપ",addItem:"માલ ઉમેરો",receive:"ચુકવણી લો",remind:"યાદ અપાવો",remindShort:"યાદ અપાવો",today:"આજે",custom:"અન્ય માલ",empty:"બિલ શરૂ કરવા માલ પસંદ કરો અથવા બારકોડ સ્કેન કરો."}},_a={"nav.khata":"Credit",udhaar:"Credit",toCollect:"To collect (credit)"},de=()=>!!a.settings&&E(),S=e=>(de()&&!tt[a.lang]?.[e]||de()&&(a.lang||"en")==="en"?_a[e]:void 0)??tt[a.lang]?.[e]??tt.en[e]??e,_=()=>de()?{Khata:"Credit",khata:"credit account",Udhaar:"Credit",udhaar:"credit"}:{Khata:"Khata",khata:"khata",Udhaar:"Udhaar",udhaar:"udhaar"},at=e=>e==="udhaar"&&de()?"Credit":p.PAY_MODES[e],st=e=>e==="Khata"&&de()?"Credit account":e,Ae=(e,t,i=t+"s")=>`${e} ${e===1?t:i}`,oe=e=>({cash:S("cash"),upi:S("upi"),card:S("card"),udhaar:S("udhaar")})[e]||e;let Ut;function w(e){const t=r("#toast");t.textContent=e,t.classList.add("show"),clearTimeout(Ut),Ut=setTimeout(()=>t.classList.remove("show"),2600)}function R(e,t,i="",{wide:s=!1,onClose:o}={}){const n=r("#modalRoot"),l=document.createElement("div");l.className="backdrop",l.innerHTML=`<div class="modal${s?" wide":""}" role="dialog" aria-modal="true" aria-label="${d(e)}">
+    <div class="modal-head"><h2>${d(e)}</h2><button class="x" data-close aria-label="Close">×</button></div>
+    <div class="modal-body">${t}</div>${i?`<div class="modal-foot">${i}</div>`:""}</div>`,l.addEventListener("click",async u=>{if(u.target===l||u.target.closest("[data-close]")){if(l.guard&&!await l.guard())return;c()}});function c(){l.remove(),o?.(),a.staleView&&!n.children.length&&a.settings&&(a.staleView=!1,a.page!=="settings"&&B(a.page))}return l.close=c,n.appendChild(l),setTimeout(()=>l.querySelector("[autofocus]")?.focus(),30),l}function J(e,t,i="OK",s=!1){return new Promise(o=>{const n=R(e,`<p>${d(t)}</p>`,`<button class="btn ghost" data-close>Cancel</button><button class="btn ${s?"bad":"pri"}" id="cfOk">${d(i)}</button>`,{onClose:()=>o(!1)});r("#cfOk",n).onclick=()=>{n.remove(),o(!0)}})}const q=!!window.Capacitor?.isNativePlatform?.(),pe=location.protocol==="app:",Ht=pe&&window.desktopApp?.platform==="darwin",ue=!q&&!pe&&(/iPhone|iPad|iPod/.test(navigator.userAgent)||/Macintosh/.test(navigator.userAgent)&&navigator.maxTouchPoints>1),F=e=>window.Capacitor?.Plugins?.[e];function Ie(e){q?location.href=e:window.open(e,"_blank","noopener")}const me=!q&&["localhost","127.0.0.1"].includes(location.hostname),ne={available:()=>q&&!!F("ShopDevice")||me,async get(e){return q&&F("ShopDevice")?(await F("ShopDevice").secureGet({name:e})).value??null:me?sessionStorage.getItem("dev-secure-"+e):null},async set(e,t){if(q&&F("ShopDevice"))return F("ShopDevice").secureSet({name:e,value:t});me&&sessionStorage.setItem("dev-secure-"+e,t)},async remove(e){if(q&&F("ShopDevice"))return F("ShopDevice").secureRemove({name:e});me&&sessionStorage.removeItem("dev-secure-"+e)}};function Ne(){const e=F("CapacitorHttp");return q&&e?t=>e.request({...t,connectTimeout:1e4,readTimeout:15e3}):me&&typeof window.__gatewayHttp=="function"?window.__gatewayHttp:null}async function $e(){a.gw=null,a.gwInfo=null,a.edc=null,a.edcInfo=null;try{const e=await ne.get("phonepe"),t=Ne();if(e){const i=JSON.parse(e);qt(i)&&(a.edcInfo={env:i.env,terminal:"••••"+i.terminalId.slice(-4)},t&&(a.edc=Ot({...i,http:t})))}}catch{a.edc=null}try{const e=await ne.get("razorpay"),t=Ne();if(!e)return;const{keyId:i,keySecret:s}=JSON.parse(e);a.gwInfo={mode:xt(i),keyMasked:Aa(i)},t&&(a.gw=Dt({keyId:i,keySecret:s,http:t}))}catch{a.gw=null}}const Ge=()=>K("gateway")&&!!a.gw,nt=()=>["device","phonepe"].includes(a.settings.payDevice),he=()=>K("edc")&&!!a.edc&&a.settings.payDevice==="phonepe";async function Fa(e){const t=await Ne()({method:"GET",url:e,responseType:"blob"}),i=String(Object.entries(t.headers||{}).find(([o])=>o.toLowerCase()==="content-type")?.[1]||"").split(";")[0].trim().toLowerCase(),s=String(t.data||"");if(t.status!==200||!/^image\/(png|jpeg|webp|svg\+xml)$/.test(i)||s.length>28e5||!/^[A-Za-z0-9+/=\s]+$/.test(s))throw new Error("QR picture could not be loaded");return`data:${i};base64,${s.replace(/\s/g,"")}`}let we;function it(){try{we??(we=new(window.AudioContext||window.webkitAudioContext)),we.resume()}catch{}}function Qa(){try{it();const e=we.currentTime;[[880,0],[1320,.18]].forEach(([t,i])=>{const s=we.createOscillator(),o=we.createGain();s.frequency.value=t,s.type="sine",o.gain.setValueAtTime(1e-4,e+i),o.gain.exponentialRampToValueAtTime(.5,e+i+.02),o.gain.exponentialRampToValueAtTime(1e-4,e+i+.6),s.connect(o).connect(we.destination),s.start(e+i),s.stop(e+i+.65)})}catch{}}function Wa(e,t){const i=Math.floor(e/100),s=e%100;return t==="hi"?`${i} रुपये${s?` ${s} पैसे`:""} प्राप्त हुए`:t==="gu"?`${i} રૂપિયા${s?` ${s} પૈસા`:""} મળ્યા`:`Received ${i} rupees${s?` ${s} paise`:""}`}function jt(e){Qa();try{navigator.vibrate?.([120,80,120])}catch{}const t=Wa(e,a.lang);setTimeout(()=>{if(q&&F("ShopDevice"))F("ShopDevice").speak({text:t,lang:a.lang}).catch(()=>{});else try{const i=new SpeechSynthesisUtterance(t);i.lang={hi:"hi-IN",gu:"gu-IN"}[a.lang]||"en-IN",speechSynthesis.speak(i)}catch{}},700)}const ot=()=>new Set(a.sales.flatMap(e=>e.payments||[]).filter(e=>e.gateway).map(e=>e.ref)),Re=()=>(q?F("PaymentAlerts"):null)||(/^(localhost|127\.0\.0\.1)$/.test(location.hostname)?window.__payAlerts:null),rt=()=>!!(a.settings?.payAlerts&&K("alerts")&&Re());function _t(e,t,i){const s=Re();if(!s)return()=>{};const o=Date.now();let n=!1,l=null;const c=async()=>{if(!n)try{const{alerts:b}=await s.recent({since:o-5e3}),h=Na(b,e,o,ot());h&&!n&&(n=!0,l?.remove?.(),t(h))}catch{}};s.status?.().then(b=>{n||i?.(b),b&&b.enabled&&!b.connected&&s.rebind?.()}).catch(()=>{}),Promise.resolve(s.addListener?.("alert",()=>c())).then(b=>{l=b,n&&b?.remove?.()}).catch(()=>{});const u=setInterval(c,1500);return c(),()=>{n=!0,clearInterval(u),l?.remove?.()}}async function Ft(e,t,{base64:i=!1,text:s=""}={}){const o=F("Filesystem"),n=F("Share"),l=await o.writeFile({path:e,data:t,directory:"CACHE",...i?{}:{encoding:"utf8"}});await n.share({title:e,text:s||void 0,files:[l.uri],dialogTitle:"Share"})}function za(e){return new Promise((t,i)=>{const s=new FileReader;s.onload=()=>t(String(s.result).split(",")[1]),s.onerror=i,s.readAsDataURL(e)})}async function Le(e,t,i="text/csv"){if(q){try{await Ft(e,t)}catch(l){/cancel/i.test(l.message)||w("Could not save file: "+l.message)}return}const s=new Blob([t],{type:i}),o=new File([s],e,{type:i});if(navigator.canShare?.({files:[o]})&&matchMedia("(pointer:coarse)").matches){navigator.share({files:[o],title:e}).catch(()=>{});return}const n=document.createElement("a");n.href=URL.createObjectURL(s),n.download=e,n.click(),setTimeout(()=>URL.revokeObjectURL(n.href),2e3)}function lt(e){return Object.entries(p.STATES).map(([t,i])=>`<option value="${t}"${t===e?" selected":""}>${t} – ${d(i)}</option>`).join("")}function Be(e){return p.GST_RATES.map(t=>`<option value="${t}"${Number(e)===t?" selected":""}>${t}%</option>`).join("")}function Va(e){return Object.entries(p.UQC).map(([t,i])=>`<option value="${t}"${t===e?" selected":""}>${t} – ${i}</option>`).join("")}const te=e=>({KGS:"kg",GMS:"g",LTR:"L",MLT:"ml",MTR:"m",PCS:"pc",NOS:"no",PAC:"pack",BOX:"box",DOZ:"dozen",BTL:"btl",SET:"set",PRS:"pair",BAG:"bag"})[e]||d(String(e||"").toLowerCase()),ae=(e,t)=>`${Number((Number(e)||0).toFixed(3))} ${te(t)}`,ee=e=>a.customers.find(t=>t.id===e),Y=e=>p.khataBalance(a.khata,e);async function ct(){const e=Math.max(await A.kvGet("maxSeen",0),a.sales[0]?.at||0);a.licenceNow=Ca(Date.now(),e),Date.now()>e&&await A.kvSet("maxSeen",Date.now())}const Ue={sync:"Sync between phone, tablet and PC",gateway:"UPI auto-confirm with sound (Razorpay)",edc:"PhonePe card machine link",alerts:"UPI auto-confirm from payment app alerts",gstr1:"GSTR-1 files for your CA",register:"Sales register (CSV)",reports:"Monthly and custom-date reports",csv:"Item list import / export (CSV)",metal:"Metal cutting mode",miracle:"Import from Miracle / Excel"},Ka=e=>Object.keys(Ue).find(t=>Ue[t]===e||e.startsWith(Ue[t])),He=()=>Math.max(Date.now(),a.licenceNow||0),dt=[["bill","Make bills and open receipts (shows prices, customers and the shop name)"],["customers","Credit page: customer names, phone numbers and dues"],["stock","Inventory and receiving material"],["items","Items and rates"],["reports","Home and Reports (sales totals)"]],be=()=>!!a.role,pt=e=>e&&typeof e=="object"?{name:String(e.name||"").slice(0,40),perms:Object.fromEntries(dt.map(([t])=>[t,e.perms?.[t]===!0]))}:null,Ya=()=>pt(a.settings?.staff?.[a.role?.id]),Qt=e=>!be()||Ya()?.perms[e]===!0,Wt={home:"reports",reports:"reports",bill:"bill",receipts:"bill",khata:"customers",inventory:"stock",items:"items"},ut=e=>be()?e==="jobs"||e==="more"||e in Wt&&Qt(Wt[e]):e!=="jobs",mt=()=>Object.entries(a.settings?.staff&&typeof a.settings.staff=="object"?a.settings.staff:{}).filter(([e])=>/^[0-9a-f]{16}$/.test(e)).map(([e,t])=>[e,pt(t)]).filter(([,e])=>e);async function zt(e,t){const i=Object.fromEntries(mt());i[e]=pt(t),a.settings={...a.settings,staff:i},await A.kvSet("settings",a.settings)}const Vt=e=>dt.map(([t,i])=>`<label class="row" style="color:var(--ink)"><input type="checkbox" data-perm="${t}"${e?.[t]?" checked":""} style="width:auto;min-height:auto"> ${d(i)}</label>`).join(""),Za=()=>`<label>Who will use the new device?<select id="rlWho"><option value="staff">An employee (limited)</option><option value="owner">The owner (everything)</option></select></label>
   <div id="rlStaff"><label>Employee or device name<input id="rlName" maxlength="40" placeholder="e.g. Cutting floor tablet"></label>
-  <p class="hint">An employee device always shows the <b>Work list</b>: the materials and cuts on each bill, with no customer, no prices and no shop name. Tick anything more it may open (you can change this later in Settings):</p>${permChecks({})}</div>`;
-function readRole(m) {
-  if ($('#rlWho', m).value === 'owner') return null;
-  const name = $('#rlName', m).value.trim(); if (!name) return { error: 'Type a name for the employee or device.' };
-  return { name, perms: Object.fromEntries([...m.querySelectorAll('[data-perm]')].map(c => [c.dataset.perm, c.checked])) };
-}
-document.addEventListener('change', e => { if (e.target.id === 'rlWho') { const box = e.target.closest('.modal')?.querySelector('#rlStaff'); if (box) box.hidden = e.target.value === 'owner'; } });
-function staffCard() {
-  if (isStaff() || !Sync.on()) return '';
-  const list = staffList();
-  return `<div class="card section" id="staffCard"><h2>Staff devices</h2>
+  <p class="hint">An employee device always shows the <b>Work list</b>: the materials and cuts on each bill, with no customer, no prices and no shop name. Tick anything more it may open (you can change this later in Settings):</p>${Vt({})}</div>`;function Ja(e){if(r("#rlWho",e).value==="owner")return null;const t=r("#rlName",e).value.trim();return t?{name:t,perms:Object.fromEntries([...e.querySelectorAll("[data-perm]")].map(i=>[i.dataset.perm,i.checked]))}:{error:"Type a name for the employee or device."}}document.addEventListener("change",e=>{if(e.target.id==="rlWho"){const t=e.target.closest(".modal")?.querySelector("#rlStaff");t&&(t.hidden=e.target.value==="owner")}});function Kt(){if(be()||!H.on())return"";const e=mt();return`<div class="card section" id="staffCard"><h2>Staff devices</h2>
     <p class="hint">Devices you added for employees, and what each may open. Every staff device always has the Work list (materials and cuts only). Add one from “Add another device” above.</p>
-    ${list.length ? `<div class="list">${list.map(([id, r]) => `<button class="li" data-staff="${id}"><div class="grow"><div class="t1">${esc(r.name || 'Employee device')}</div><div class="t2">${esc(STAFF_PERMS.filter(([k]) => r.perms[k]).map(([k]) => ({ bill: 'Bills', customers: 'Credit', stock: 'Inventory', items: 'Items', reports: 'Reports' })[k]).join(', ') || 'Work list only')}</div></div>›</button>`).join('')}</div>` : '<p class="hint">No staff devices yet.</p>'}</div>`;
-}
-function wireStaff(root) {
-  root.querySelectorAll('[data-staff]').forEach(b => b.onclick = () => {
-    const id = b.dataset.staff, rec = Object.fromEntries(staffList())[id]; if (!rec) return;
-    const m = modal('Staff device', `<label>Employee or device name<input id="rlName" maxlength="40" value="${esc(rec.name)}"></label><p class="hint">Always on: Work list (materials and cuts, no customer, prices or shop name). Also allow:</p>${permChecks(rec.perms)}
-      <p class="hint">The device follows the change the next time it is online.</p>`, '<button class="btn pri big" id="rlSave">Save</button>');
-    $('#rlSave', m).onclick = async () => {
-      await saveStaff(id, { name: $('#rlName', m).value.trim() || rec.name, perms: Object.fromEntries([...m.querySelectorAll('[data-perm]')].map(c => [c.dataset.perm, c.checked])) });
-      m.close(); toast('Saved'); const c = $('#staffCard'); if (c) { c.outerHTML = staffCard(); wireStaff($('#page-settings')); }
-    };
-  });
-}
-/** The staff view: recent bills as a job list. Only what was sold and what to cut. */
-function renderJobs() {
-  const p = $('#page-jobs'); S.jobsDays ??= 1;
-  const since = Date.now() - S.jobsDays * 864e5, today = C.istDate();
-  const list = S.sales.filter(s => s.status !== 'cancelled' && (S.jobsDays === 1 ? C.istDate(s.at) === today : s.at >= since)).sort((a, b) => b.at - a.at).slice(0, 200);
-  const line = l => (l.metal && Number(l.metal.pieces) > 0
-    ? `<li><b>${esc(String(l.name).split(' — ')[0])}</b> — cut <b>${esc(Number(l.metal.pieces))}</b> × <b>${esc(Metal.fmtMm(l.metal.pieceMm))}</b>${Array.isArray(l.metal.cuts) && l.metal.cuts.some(k => k.barId) ? ` <span class="hint">from ${esc(l.metal.cuts.filter(k => k.barId).map(k => k.code).join(', '))}</span>` : ''}</li>`
-    : `<li><b>${esc(l.name)}</b> × ${esc(fmtQty(l.qty, l.unit))}</li>`);
-  p.innerHTML = `<div class="toolbar">${[[1, 'Today'], [7, '7 days'], [30, '30 days']].map(([d, label]) => `<button class="btn sm${S.jobsDays === d ? ' pri' : ''}" data-jd="${d}">${label}</button>`).join('')}<span class="hint grow" style="text-align:right">${plural(list.length, 'bill')}</span></div>
-    ${list.map(s => `<div class="card"><div class="row"><b>${esc(s.number)}</b><span class="hint grow">${esc(C.displayDateTime(s.at))}</span></div><ul style="margin:6px 0 0;padding-left:20px">${(s.bill?.lines || []).filter(l => !l.charge && !l.labour).map(line).join('')}</ul></div>`).join('')
-      || '<div class="empty"><div class="empty-icon">🧰</div><b>No bills in this period</b></div>'}`;
-  p.querySelectorAll('[data-jd]').forEach(b => b.onclick = () => { S.jobsDays = Number(b.dataset.jd); renderJobs(); });
-}
-
-/* ---------- activation: copies handed out directly need the provider's one-time code, and a paid period that has not ended ---------- */
-const needsActivation = () => (REQUIRE_ACTIVATION || (DEV_LOCAL && localStorage.getItem('dev-require-activation') === '1')) && Sync.available();
-/** Locked = no new bills and no stock or item changes. Old bills, printing, reports and backup always stay open. */
-const locked = () => needsActivation() && !planActive(S.plan, planNow());
-function blockedByLock() {
-  if (!locked()) return false;
-  toast(!Sync.on() ? 'Activate the app first: open Bill and type your activation code.' : 'Your subscription has ended or is paused. Ask your provider to renew it.');
-  return true;
-}
-function renderLock(p) {
-  const fmt = sec => new Date(sec * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-  const keep = '<p class="hint">Your old bills, printing, reports and <b>Backup now</b> keep working.</p>';
-  if (!Sync.on()) {
-    p.innerHTML = `<div class="setup"><div class="card"><h2>Activate this app</h2>
+    ${e.length?`<div class="list">${e.map(([t,i])=>`<button class="li" data-staff="${t}"><div class="grow"><div class="t1">${d(i.name||"Employee device")}</div><div class="t2">${d(dt.filter(([s])=>i.perms[s]).map(([s])=>({bill:"Bills",customers:"Credit",stock:"Inventory",items:"Items",reports:"Reports"})[s]).join(", ")||"Work list only")}</div></div>›</button>`).join("")}</div>`:'<p class="hint">No staff devices yet.</p>'}</div>`}function Yt(e){e.querySelectorAll("[data-staff]").forEach(t=>t.onclick=()=>{const i=t.dataset.staff,s=Object.fromEntries(mt())[i];if(!s)return;const o=R("Staff device",`<label>Employee or device name<input id="rlName" maxlength="40" value="${d(s.name)}"></label><p class="hint">Always on: Work list (materials and cuts, no customer, prices or shop name). Also allow:</p>${Vt(s.perms)}
+      <p class="hint">The device follows the change the next time it is online.</p>`,'<button class="btn pri big" id="rlSave">Save</button>');r("#rlSave",o).onclick=async()=>{await zt(i,{name:r("#rlName",o).value.trim()||s.name,perms:Object.fromEntries([...o.querySelectorAll("[data-perm]")].map(l=>[l.dataset.perm,l.checked]))}),o.close(),w("Saved");const n=r("#staffCard");n&&(n.outerHTML=Kt(),Yt(r("#page-settings")))}})}function Zt(){const e=r("#page-jobs");a.jobsDays??(a.jobsDays=1);const t=Date.now()-a.jobsDays*864e5,i=p.istDate(),s=a.sales.filter(n=>n.status!=="cancelled"&&(a.jobsDays===1?p.istDate(n.at)===i:n.at>=t)).sort((n,l)=>l.at-n.at).slice(0,200),o=n=>n.metal&&Number(n.metal.pieces)>0?`<li><b>${d(String(n.name).split(" — ")[0])}</b> — cut <b>${d(Number(n.metal.pieces))}</b> × <b>${d(L.fmtMm(n.metal.pieceMm))}</b>${Array.isArray(n.metal.cuts)&&n.metal.cuts.some(l=>l.barId)?` <span class="hint">from ${d(n.metal.cuts.filter(l=>l.barId).map(l=>l.code).join(", "))}</span>`:""}</li>`:`<li><b>${d(n.name)}</b> × ${d(ae(n.qty,n.unit))}</li>`;e.innerHTML=`<div class="toolbar">${[[1,"Today"],[7,"7 days"],[30,"30 days"]].map(([n,l])=>`<button class="btn sm${a.jobsDays===n?" pri":""}" data-jd="${n}">${l}</button>`).join("")}<span class="hint grow" style="text-align:right">${Ae(s.length,"bill")}</span></div>
+    ${s.map(n=>`<div class="card"><div class="row"><b>${d(n.number)}</b><span class="hint grow">${d(p.displayDateTime(n.at))}</span></div><ul style="margin:6px 0 0;padding-left:20px">${(n.bill?.lines||[]).filter(l=>!l.charge&&!l.labour).map(o).join("")}</ul></div>`).join("")||'<div class="empty"><div class="empty-icon">🧰</div><b>No bills in this period</b></div>'}`,e.querySelectorAll("[data-jd]").forEach(n=>n.onclick=()=>{a.jobsDays=Number(n.dataset.jd),Zt()})}const Xa=()=>(Ha||me&&localStorage.getItem("dev-require-activation")==="1")&&H.available(),fe=()=>Xa()&&!qe(a.plan,He());function ht(){return fe()?(w(H.on()?"Your subscription has ended or is paused. Ask your provider to renew it.":"Activate the app first: open Bill and type your activation code."),!0):!1}function es(e){const t=o=>new Date(o*1e3).toLocaleDateString("en-IN",{day:"numeric",month:"short",year:"numeric"}),i='<p class="hint">Your old bills, printing, reports and <b>Backup now</b> keep working.</p>';if(!H.on()){e.innerHTML=`<div class="setup"><div class="card"><h2>Activate this app</h2>
       <p>Type the activation code you received from your provider. It works once, for this device. Internet is needed only for this step.</p>
       <label>Activation code<input id="acCode" maxlength="14" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCDE-12345"></label>
       <div id="acMsg"></div><button class="btn pri big" style="width:100%" id="acGo">Activate</button>
-      <button class="btn ghost" style="width:100%;margin-top:10px" id="acJoin">This is a second device? Join an existing shop</button>${keep}</div></div>`;
-    $('#acJoin').onclick = () => Sync.join();
-    $('#acGo').onclick = async () => {
-      const b = $('#acGo'); b.disabled = true; $('#acMsg').innerHTML = '<p class="hint">Connecting…</p>';
-      try { await Sync.connect($('#acCode').value.trim()); toast('Activated ✓'); applyChrome(); go(locked() ? 'bill' : 'home'); }
-      catch (e) { b.disabled = false; $('#acMsg').innerHTML = `<div class="alert bad">${esc(e.message || 'Could not activate.')}</div>`; }
-    };
-    return;
-  }
-  const pl = S.plan;
-  p.innerHTML = `<div class="setup"><div class="card"><h2>${pl?.status === 'suspended' ? 'Subscription paused' : 'Subscription ended'}</h2>
-    <p>${pl?.status === 'suspended' ? 'Your provider has paused this shop’s subscription.' : pl?.until ? `The paid period ended on <b>${esc(fmt(pl.until))}</b>.` : 'This shop has no active subscription.'} New bills and stock changes are off until your provider renews it.</p>
-    <button class="btn pri big" style="width:100%" id="acRetry">I have renewed — check again</button>${keep}</div></div>`;
-  $('#acRetry').onclick = async () => { $('#acRetry').disabled = true; await Sync.run(); if (locked()) { toast('Still not renewed. Is the internet on?'); if ($('#acRetry')) $('#acRetry').disabled = false; } };
-}
-/** May this shop use the feature right now? */
-const can = key => planAllows(S.plan, key, planNow());
-const isPro = () => planActive(S.plan, planNow()) && PAID_FEATURES.some(k => S.plan.features[k]);
-const lockTag = key => ((key ? can(key) : isPro()) ? '' : '🔒 ');
-function requirePro(feature, fn) { const key = featureKey(feature); return (...a) => ((key ? can(key) : isPro()) ? fn(...a) : planModal(feature)); }
-/** Why a feature is locked, and what to do about it. */
-function planModal(feature) {
-  const p = S.plan, on = planActive(p, planNow());
-  const m = modal(feature ? '🔒 Not in your plan' : 'Your plan', `
-    ${feature ? `<p><b>${esc(feature)}</b> is a subscription feature.</p>` : ''}
-    ${!p ? `<div class="alert warn">This shop is not connected to a subscription yet.</div>
-        <p class="hint">Ask your provider for an <b>invite code</b>, then open Settings → Sync devices & subscription → “Connect with an invite code”. The features in your plan switch on by themselves.</p>`
-      : !on ? `<div class="alert warn">Your subscription has ${p.status === 'suspended' ? 'been paused' : 'ended'}. Renew it with your provider and the features switch back on by themselves.</div>`
-      : feature ? '<div class="alert warn">Your subscription plan does not include this feature. Ask your provider to turn it on — it switches on here by itself.</div>' : ''}
-    ${p ? `<p class="hint">Included now: ${PAID_FEATURES.filter(k => can(k)).map(k => esc(FEATURE_LABEL[k])).join(' · ') || 'no extra features'}.</p>` : ''}
-    <p class="hint">Billing, UPI QR, ${W().khata}, receipts and WhatsApp are always free and never switch off.</p>`,
-    `${!p ? '<button class="btn pri big" id="pmGo">Open Settings</button>' : '<button class="btn" data-close>OK</button>'}`);
-  $('#pmGo', m)?.addEventListener('click', () => { m.close(); go('settings'); });
-}
-function gatewayCard() {
-  const st = S.gwInfo;
-  const dev = ['device', 'phonepe'].includes(S.settings.payDevice) ? S.settings.payDevice : 'phone';
-  return `<div class="card section" id="gwCard"><h2>UPI payments</h2>
+      <button class="btn ghost" style="width:100%;margin-top:10px" id="acJoin">This is a second device? Join an existing shop</button>${i}</div></div>`,r("#acJoin").onclick=()=>H.join(),r("#acGo").onclick=async()=>{const o=r("#acGo");o.disabled=!0,r("#acMsg").innerHTML='<p class="hint">Connecting…</p>';try{await H.connect(r("#acCode").value.trim()),w("Activated ✓"),ve(),B(fe()?"bill":"home")}catch(n){o.disabled=!1,r("#acMsg").innerHTML=`<div class="alert bad">${d(n.message||"Could not activate.")}</div>`}};return}const s=a.plan;e.innerHTML=`<div class="setup"><div class="card"><h2>${s?.status==="suspended"?"Subscription paused":"Subscription ended"}</h2>
+    <p>${s?.status==="suspended"?"Your provider has paused this shop’s subscription.":s?.until?`The paid period ended on <b>${d(t(s.until))}</b>.`:"This shop has no active subscription."} New bills and stock changes are off until your provider renews it.</p>
+    <button class="btn pri big" style="width:100%" id="acRetry">I have renewed — check again</button>${i}</div></div>`,r("#acRetry").onclick=async()=>{r("#acRetry").disabled=!0,await H.run(),fe()&&(w("Still not renewed. Is the internet on?"),r("#acRetry")&&(r("#acRetry").disabled=!1))}}const K=e=>Ea(a.plan,e,He()),je=()=>qe(a.plan,He())&&Gt.some(e=>a.plan.features[e]),se=e=>(e?K(e):je())?"":"🔒 ";function re(e,t){const i=Ka(e);return(...s)=>(i?K(i):je())?t(...s):Me(e)}function Me(e){const t=a.plan,i=qe(t,He()),s=R(e?"🔒 Not in your plan":"Your plan",`
+    ${e?`<p><b>${d(e)}</b> is a subscription feature.</p>`:""}
+    ${t?i?e?'<div class="alert warn">Your subscription plan does not include this feature. Ask your provider to turn it on — it switches on here by itself.</div>':"":`<div class="alert warn">Your subscription has ${t.status==="suspended"?"been paused":"ended"}. Renew it with your provider and the features switch back on by themselves.</div>`:`<div class="alert warn">This shop is not connected to a subscription yet.</div>
+        <p class="hint">Ask your provider for an <b>invite code</b>, then open Settings → Sync devices & subscription → “Connect with an invite code”. The features in your plan switch on by themselves.</p>`}
+    ${t?`<p class="hint">Included now: ${Gt.filter(o=>K(o)).map(o=>d(Ue[o])).join(" · ")||"no extra features"}.</p>`:""}
+    <p class="hint">Billing, UPI QR, ${_().khata}, receipts and WhatsApp are always free and never switch off.</p>`,`${t?'<button class="btn" data-close>OK</button>':'<button class="btn pri big" id="pmGo">Open Settings</button>'}`);r("#pmGo",s)?.addEventListener("click",()=>{s.close(),B("settings")})}function bt(){const e=a.gwInfo,t=["device","phonepe"].includes(a.settings.payDevice)?a.settings.payDevice:"phone";return`<div class="card section" id="gwCard"><h2>UPI payments</h2>
     <label>Where does the customer see the UPI QR?<select id="gwDevice">
-      <option value="phone"${dev === 'phone' ? ' selected' : ''}>On this phone / tablet (QR for the exact bill amount)</option>
-      <option value="device"${dev === 'device' ? ' selected' : ''}>On my payment device from the bank / gateway (soundbox QR, card machine)</option>
-      <option value="phonepe"${dev === 'phonepe' ? ' selected' : ''}>On my PhonePe card machine — the app sends the amount to it</option></select></label>
-    ${dev === 'phonepe' ? `<div class="card" style="margin:8px 0;padding:10px"><b>${lockTag('edc')}PhonePe card machine</b>
-      ${S.edcInfo ? `<p>✓ Connected · terminal ${esc(S.edcInfo.terminal)} · ${S.edcInfo.env === 'uat' ? 'TEST (UAT)' : 'Live'}${can('edc') ? '' : ' · <b>not in your plan</b>'}</p>` : '<p class="hint">Not connected yet — until then the machine is used like any other device (tap “Payment received”).</p>'}
-      <div class="row"><button class="btn ${S.edcInfo ? 'ghost' : 'pri'}" id="edcConnect"${secure.available() ? '' : ' disabled'}>${S.edcInfo ? 'Change details' : 'Connect PhonePe machine'}</button>${S.edcInfo ? '<button class="btn ghost" id="edcOff">Disconnect</button>' : ''}</div></div>` : ''}
-    <p class="hint">${dev === 'phonepe' ? 'Tap UPI or Card at checkout and the amount appears on your PhonePe machine. The customer pays there and the app finishes the bill by itself.' : dev === 'device' ? 'The app shows only the amount to collect — no QR on the phone. With Razorpay connected (Pro), it confirms the payment by itself when that exact amount reaches your Razorpay account; otherwise tap “Payment received” when your device announces it.' : 'The app shows a QR for the exact bill amount; the customer cannot change the amount.'}</p>
-    <h3 style="margin-top:14px">${lockTag('alerts')}Free auto-confirm from your payment app</h3>
+      <option value="phone"${t==="phone"?" selected":""}>On this phone / tablet (QR for the exact bill amount)</option>
+      <option value="device"${t==="device"?" selected":""}>On my payment device from the bank / gateway (soundbox QR, card machine)</option>
+      <option value="phonepe"${t==="phonepe"?" selected":""}>On my PhonePe card machine — the app sends the amount to it</option></select></label>
+    ${t==="phonepe"?`<div class="card" style="margin:8px 0;padding:10px"><b>${se("edc")}PhonePe card machine</b>
+      ${a.edcInfo?`<p>✓ Connected · terminal ${d(a.edcInfo.terminal)} · ${a.edcInfo.env==="uat"?"TEST (UAT)":"Live"}${K("edc")?"":" · <b>not in your plan</b>"}</p>`:'<p class="hint">Not connected yet — until then the machine is used like any other device (tap “Payment received”).</p>'}
+      <div class="row"><button class="btn ${a.edcInfo?"ghost":"pri"}" id="edcConnect"${ne.available()?"":" disabled"}>${a.edcInfo?"Change details":"Connect PhonePe machine"}</button>${a.edcInfo?'<button class="btn ghost" id="edcOff">Disconnect</button>':""}</div></div>`:""}
+    <p class="hint">${t==="phonepe"?"Tap UPI or Card at checkout and the amount appears on your PhonePe machine. The customer pays there and the app finishes the bill by itself.":t==="device"?"The app shows only the amount to collect — no QR on the phone. With Razorpay connected (Pro), it confirms the payment by itself when that exact amount reaches your Razorpay account; otherwise tap “Payment received” when your device announces it.":"The app shows a QR for the exact bill amount; the customer cannot change the amount."}</p>
+    <h3 style="margin-top:14px">${se("alerts")}Free auto-confirm from your payment app</h3>
     <p class="hint">Use <b>Google Pay for Business, PhonePe Business or Paytm for Business</b> (or the normal Google Pay / PhonePe / Paytm / BHIM app) on this phone for your shop's UPI ID. When it shows “₹250 received”, this app matches it to the open bill, rings, says the amount and opens the receipt. <b>No gateway, no fees.</b></p>
-    ${alertsPlugin() || !NATIVE ? `<label class="check"><input type="checkbox" id="alOn"${S.settings.payAlerts ? ' checked' : ''}${alertsPlugin() ? '' : ' disabled'}> Auto-confirm UPI from payment app alerts</label>
+    ${Re()||!q?`<label class="check"><input type="checkbox" id="alOn"${a.settings.payAlerts?" checked":""}${Re()?"":" disabled"}> Auto-confirm UPI from payment app alerts</label>
       <div id="alAccess" class="hint"></div>
-      <p class="hint">🔒 Only alerts from those payment apps are read — every other notification is ignored. Nothing is stored or sent anywhere; the app keeps the last few payment alerts in memory for 30 minutes. You can turn it off any time in Android settings.</p>` : ''}
-    ${!NATIVE ? '<div class="alert warn">Available in the Android app.</div>' : ''}
-    <h3 style="margin-top:14px">${lockTag('gateway')}Auto-confirm with Razorpay</h3>
+      <p class="hint">🔒 Only alerts from those payment apps are read — every other notification is ignored. Nothing is stored or sent anywhere; the app keeps the last few payment alerts in memory for 30 minutes. You can turn it off any time in Android settings.</p>`:""}
+    ${q?"":'<div class="alert warn">Available in the Android app.</div>'}
+    <h3 style="margin-top:14px">${se("gateway")}Auto-confirm with Razorpay</h3>
     <p class="hint">Each bill gets its own QR on <b>your own Razorpay account</b>. When the customer pays, the app rings, says the amount and finishes the bill — no checking the bank app. Money goes straight to your Razorpay account; this app never touches it.</p>
-    ${!secure.available() ? '<div class="alert warn">Available in the Android app.</div>' : st ? `<p><b>✓ Connected</b> · ${st.mode === 'test' ? 'TEST mode (no real money)' : 'Live'} · Key ${esc(st.keyMasked)}${isPro() ? '' : ' · <b>needs Pro</b>'}</p>` : ''}
-    <div class="row"><button class="btn ${st ? 'ghost' : 'pri'}" id="gwConnect"${secure.available() ? '' : ' disabled'}>${st ? 'Change keys' : 'Connect Razorpay'}</button><button class="btn ghost" id="gwSound">🔔 Test sound</button>${st ? '<button class="btn ghost" id="gwOff">Disconnect</button>' : ''}</div>
-    <p class="hint">Have a Paytm / PhonePe soundbox? It only announces payments made to that company's QR, so it stays quiet for these QR codes — this app announces them instead.</p></div>`;
-}
-function wireGatewayCard(root) {
-  const redraw = () => { $('#gwCard').outerHTML = gatewayCard(); wireGatewayCard(root); };
-  $('#gwConnect', root).onclick = requirePro('UPI auto-confirm with sound (Razorpay)', () => gatewayModal(redraw));
-  $('#gwSound', root).onclick = () => announcePayment(25000);
-  const pl = alertsPlugin(), access = $('#alAccess', root);
-  const showAccess = async () => {
-    if (!pl || !access) return;
-    const st = await pl.status().catch(() => null);
-    access.innerHTML = st?.enabled ? `✓ Notification access is on${st.connected ? '' : ' (connecting…)'} · reads: ${esc(Object.values(ALERT_APPS).join(', '))}`
-      : '<div class="alert warn" style="margin:6px 0">Notification access is off. Tap below, find <b>Atmanirbhar</b> and allow it.</div><button class="btn sm pri" id="alOpen">Open Android setting</button>';
-    $('#alOpen', root)?.addEventListener('click', () => pl.openSettings().catch(() => toast('Open Settings → Notifications → Notification access')));
-  };
-  if (S.settings.payAlerts) showAccess();
-  $('#alOn', root)?.addEventListener('change', requirePro('UPI auto-confirm from payment app alerts', async () => {
-    const on = $('#alOn', root).checked;
-    if (on && !await confirmBox('Read payment alerts?', 'Atmanirbhar will read notifications from Google Pay, PhonePe, Paytm and BHIM only, to spot “money received” alerts and finish the bill. Other notifications are ignored and nothing leaves this phone. Android will ask you to allow Notification access.', 'Allow')) { $('#alOn', root).checked = false; return; }
-    S.settings.payAlerts = on; await db.kvSet('settings', S.settings); redraw();
-    if (on) { const st = await pl?.status().catch(() => null); if (!st?.enabled) pl?.openSettings().catch(() => {}); }
-  }));
-  if (!can('alerts') && $('#alOn', root)) $('#alOn', root).addEventListener('click', e => { if (!can('alerts')) { e.preventDefault(); planModal('UPI auto-confirm from payment app alerts'); } });
-  $('#edcConnect', root)?.addEventListener('click', requirePro('PhonePe card machine link', () => edcModal(redraw)));
-  $('#edcOff', root)?.addEventListener('click', async () => {
-    if (!await confirmBox('Disconnect PhonePe machine?', 'The PhonePe details are deleted from this phone.', 'Disconnect', true)) return;
-    await secure.remove('phonepe'); await refreshGateway(); redraw();
-  });
-  $('#gwDevice', root).onchange = async e => { S.settings.payDevice = e.target.value; await db.kvSet('settings', S.settings); redraw(); toast('Saved'); };
-  $('#gwOff', root)?.addEventListener('click', async () => {
-    if (!await confirmBox('Disconnect Razorpay?', 'The keys are deleted from this phone. UPI goes back to your own QR with manual confirmation.', 'Disconnect', true)) return;
-    await secure.remove('razorpay'); await refreshGateway(); redraw();
-  });
-}
-function edcModal(done) {
-  const m = modal('Connect PhonePe card machine', `
+    ${ne.available()?e?`<p><b>✓ Connected</b> · ${e.mode==="test"?"TEST mode (no real money)":"Live"} · Key ${d(e.keyMasked)}${je()?"":" · <b>needs Pro</b>"}</p>`:"":'<div class="alert warn">Available in the Android app.</div>'}
+    <div class="row"><button class="btn ${e?"ghost":"pri"}" id="gwConnect"${ne.available()?"":" disabled"}>${e?"Change keys":"Connect Razorpay"}</button><button class="btn ghost" id="gwSound">🔔 Test sound</button>${e?'<button class="btn ghost" id="gwOff">Disconnect</button>':""}</div>
+    <p class="hint">Have a Paytm / PhonePe soundbox? It only announces payments made to that company's QR, so it stays quiet for these QR codes — this app announces them instead.</p></div>`}function ft(e){const t=()=>{r("#gwCard").outerHTML=bt(),ft(e)};r("#gwConnect",e).onclick=re("UPI auto-confirm with sound (Razorpay)",()=>as(t)),r("#gwSound",e).onclick=()=>jt(25e3);const i=Re(),s=r("#alAccess",e),o=async()=>{if(!i||!s)return;const n=await i.status().catch(()=>null);s.innerHTML=n?.enabled?`✓ Notification access is on${n.connected?"":" (connecting…)"} · reads: ${d(Object.values(Ra).join(", "))}`:'<div class="alert warn" style="margin:6px 0">Notification access is off. Tap below, find <b>Atmanirbhar</b> and allow it.</div><button class="btn sm pri" id="alOpen">Open Android setting</button>',r("#alOpen",e)?.addEventListener("click",()=>i.openSettings().catch(()=>w("Open Settings → Notifications → Notification access")))};a.settings.payAlerts&&o(),r("#alOn",e)?.addEventListener("change",re("UPI auto-confirm from payment app alerts",async()=>{const n=r("#alOn",e).checked;if(n&&!await J("Read payment alerts?","Atmanirbhar will read notifications from Google Pay, PhonePe, Paytm and BHIM only, to spot “money received” alerts and finish the bill. Other notifications are ignored and nothing leaves this phone. Android will ask you to allow Notification access.","Allow")){r("#alOn",e).checked=!1;return}a.settings.payAlerts=n,await A.kvSet("settings",a.settings),t(),n&&((await i?.status().catch(()=>null))?.enabled||i?.openSettings().catch(()=>{}))})),!K("alerts")&&r("#alOn",e)&&r("#alOn",e).addEventListener("click",n=>{K("alerts")||(n.preventDefault(),Me("UPI auto-confirm from payment app alerts"))}),r("#edcConnect",e)?.addEventListener("click",re("PhonePe card machine link",()=>ts(t))),r("#edcOff",e)?.addEventListener("click",async()=>{await J("Disconnect PhonePe machine?","The PhonePe details are deleted from this phone.","Disconnect",!0)&&(await ne.remove("phonepe"),await $e(),t())}),r("#gwDevice",e).onchange=async n=>{a.settings.payDevice=n.target.value,await A.kvSet("settings",a.settings),t(),w("Saved")},r("#gwOff",e)?.addEventListener("click",async()=>{await J("Disconnect Razorpay?","The keys are deleted from this phone. UPI goes back to your own QR with manual confirmation.","Disconnect",!0)&&(await ne.remove("razorpay"),await $e(),t())})}function ts(e){const t=R("Connect PhonePe card machine",`
     <p class="hint">Ask PhonePe (your PhonePe business contact) to enable <b>Integrated EDC</b> for your machine. They give you these details:</p>
     <div class="grid2"><label>Merchant ID<input id="edMid" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64"></label>
     <label>Store ID<input id="edSid" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64"></label></div>
@@ -402,1824 +44,371 @@ function edcModal(done) {
     <div class="grid2"><label>Salt key<input id="edKey" type="password" autocomplete="off" spellcheck="false" maxlength="128"></label>
     <label>Salt index<input id="edIdx" inputmode="numeric" maxlength="3" value="1"></label></div>
     <label>Mode<select id="edEnv"><option value="uat">Test (UAT) — no real money</option><option value="prod">Live</option></select></label>
-    <p class="hint">Stored encrypted on this phone only (Android Keystore), sent only to PhonePe, never in backups. Never share the salt key.</p><div id="edMsg"></div>`,
-    `<button class="btn ghost" data-close>Cancel</button><button class="btn pri" id="edSave">Check and save</button>`);
-  $('#edSave', m).onclick = async () => {
-    const v = id => $(id, m).value.trim();
-    const c = { merchantId: v('#edMid'), storeId: v('#edSid'), terminalId: v('#edTid'), saltKey: v('#edKey'), saltIndex: v('#edIdx'), env: v('#edEnv') };
-    const msg = $('#edMsg', m);
-    if (!validEdcCreds(c)) return msg.innerHTML = '<div class="alert bad">Please check the details — IDs use letters, digits and _ only; the salt index is a number.</div>';
-    const http = gatewayHttp(); if (!http) return msg.innerHTML = '<div class="alert bad">Available in the Android app.</div>';
-    $('#edSave', m).disabled = true; msg.innerHTML = '<p class="hint">Checking with PhonePe…</p>';
-    try {
-      await phonepeEdc({ ...c, http }).test();
-      await secure.set('phonepe', JSON.stringify(c)); await refreshGateway(); m.close(); toast('PhonePe machine connected ✓'); done();
-    } catch (e) { $('#edSave', m).disabled = false; msg.innerHTML = `<div class="alert bad">${esc(e.message || 'Could not connect.')}</div>`; }
-  };
-}
-function gatewayModal(done) {
-  const m = modal('Connect Razorpay', `
+    <p class="hint">Stored encrypted on this phone only (Android Keystore), sent only to PhonePe, never in backups. Never share the salt key.</p><div id="edMsg"></div>`,'<button class="btn ghost" data-close>Cancel</button><button class="btn pri" id="edSave">Check and save</button>');r("#edSave",t).onclick=async()=>{const i=l=>r(l,t).value.trim(),s={merchantId:i("#edMid"),storeId:i("#edSid"),terminalId:i("#edTid"),saltKey:i("#edKey"),saltIndex:i("#edIdx"),env:i("#edEnv")},o=r("#edMsg",t);if(!qt(s))return o.innerHTML='<div class="alert bad">Please check the details — IDs use letters, digits and _ only; the salt index is a number.</div>';const n=Ne();if(!n)return o.innerHTML='<div class="alert bad">Available in the Android app.</div>';r("#edSave",t).disabled=!0,o.innerHTML='<p class="hint">Checking with PhonePe…</p>';try{await Ot({...s,http:n}).test(),await ne.set("phonepe",JSON.stringify(s)),await $e(),t.close(),w("PhonePe machine connected ✓"),e()}catch(l){r("#edSave",t).disabled=!1,o.innerHTML=`<div class="alert bad">${d(l.message||"Could not connect.")}</div>`}}}function as(e){const t=R("Connect Razorpay",`
     <ol class="hint" style="padding-left:18px;margin:0 0 10px">
       <li>Log in to the Razorpay Dashboard → <b>Account &amp; Settings → API Keys</b> → generate a key.</li>
       <li>Ask Razorpay support to turn on <b>QR Codes</b> for your account (one time).</li>
       <li>Type both keys below. Start with <b>Test</b> keys (rzp_test_…) to try it safely.</li></ol>
     <label>Key ID<input id="gwKey" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="60" placeholder="rzp_live_…"></label>
     <label>Key Secret<input id="gwSecret" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="80"></label>
-    <p class="hint">The secret is stored encrypted on this phone only (Android Keystore). It is never sent anywhere except to Razorpay, and is not included in backups. Never share it.</p><div id="gwMsg"></div>`,
-    `<button class="btn ghost" data-close>Cancel</button><button class="btn pri" id="gwSave">Check and save</button>`);
-  $('#gwSave', m).onclick = async () => {
-    const keyId = $('#gwKey', m).value.trim(), keySecret = $('#gwSecret', m).value.trim(), msg = $('#gwMsg', m);
-    if (!keyMode(keyId)) return msg.innerHTML = '<div class="alert bad">Key ID should start with rzp_live_ or rzp_test_.</div>';
-    if (!validSecret(keySecret)) return msg.innerHTML = '<div class="alert bad">The Key Secret does not look right — copy it again from Razorpay.</div>';
-    const http = gatewayHttp(); if (!http) return msg.innerHTML = '<div class="alert bad">Available in the Android app.</div>';
-    $('#gwSave', m).disabled = true; msg.innerHTML = '<p class="hint">Checking with Razorpay…</p>';
-    try {
-      const gw = razorpay({ keyId, keySecret, http });
-      await gw.test();
-      const qr = await gw.createQr({ amountPaise: 100, billRef: 'SETUP-CHECK', shopName: S.settings.shopName }); // proves QR Codes are enabled; closed at once
-      await gw.close(qr.id);
-      await secure.set('razorpay', JSON.stringify({ keyId, keySecret }));
-      await refreshGateway(); m.close(); toast('Razorpay connected ✓'); done();
-    } catch (e) {
-      $('#gwSave', m).disabled = false;
-      msg.innerHTML = `<div class="alert bad">${esc(e.kind === 'feature' ? 'Keys are fine, but QR Codes are not turned on for your Razorpay account yet. Ask Razorpay support to enable “QR Codes”, then try again.' : e.message || 'Could not connect.')}</div>`;
-    }
-  };
-}
-
-/* ================= boot ================= */
-/** Highest stock-label number this device has used (labels are B-0001… here, B2-0001… on a shop's second device). */
-function ownBarSeq() { const re = new RegExp('^' + Sync.barPrefix() + '-(\\d+)$', 'i'); S.barSeq = Math.max(S.barSeqSaved || 0, S.barSeq || 0, ...S.bars.map(b => Number(re.exec(b.code)?.[1]) || 0)); }
-/** Reads everything a shop's devices share. Used at start-up and again whenever sync brings in changes. */
-async function loadShared() {
-  S.departments = await db.kvGet('departments', []);
-  if (!Array.isArray(S.departments)) S.departments = [];
-  for (const s of ['products', 'customers', 'sales', 'creditNotes', 'khata', 'dayClose', 'bars']) S[s] = await db.all(s);
-  S.grades = await db.kvGet('grades', []); if (!Array.isArray(S.grades)) S.grades = [];
-  S.grades = S.grades.filter(g => g && typeof g === 'object' && typeof g.id === 'string' && typeof g.name === 'string' && g.name.trim() && typeof g.density === 'number' && g.density >= 500 && g.density <= 25000)
-    .map(g => ({ id: g.id, name: g.name.slice(0, 20), density: g.density, ratePaise: Number.isSafeInteger(g.ratePaise) && g.ratePaise >= 0 ? g.ratePaise : 0, hsn: C.validHsn(g.hsn) ? String(g.hsn) : '', gstRate: C.GST_RATES.includes(g.gstRate) ? g.gstRate : 18 }));
-  S.bars = S.bars.filter(b => b && typeof b === 'object' && typeof b.id === 'string' && typeof b.code === 'string' && /^[A-Za-z0-9-]{1,12}$/.test(b.code) && typeof b.materialId === 'string' && typeof b.lengthMm === 'number' && Number.isFinite(b.lengthMm) && b.lengthMm >= 0 && b.lengthMm <= 100000 && ['stock', 'used', 'scrap', 'void'].includes(b.status))
-    .map(b => ({ ...b, origLengthMm: typeof b.origLengthMm === 'number' && Number.isFinite(b.origLengthMm) && b.origLengthMm >= b.lengthMm ? b.origLengthMm : b.lengthMm, receivedAt: Number(b.receivedAt) || 0, supplierCode: typeof b.supplierCode === 'string' ? b.supplierCode.slice(0, 60) : '', supplier: typeof b.supplier === 'string' ? C.cleanText(b.supplier).replace(/[<>"]/g, '').slice(0, 30) : '', heatNo: typeof b.heatNo === 'string' ? b.heatNo.replace(/[^A-Za-z0-9/ -]/g, '').slice(0, 24) : '' }));
-  // materials: a product only counts as a bar material when its shape and sizes are valid numbers
-  S.products = S.products.map(p => (p && p.metal && !(typeof p.metal === 'object' && typeof p.metal.shape === 'string' && Array.isArray(p.metal.dims) && p.metal.dims.every(d => typeof d === 'number' && Number.isFinite(d)) && typeof p.metal.gradeId === 'string' && (p.metal.kind == null || typeof p.metal.kind === 'string')) ? { ...p, metal: undefined } : p));
-  S.barSeqSaved = Number(await db.kvGet('barSeq', 0)) || 0; ownBarSeq();
-  S.sales.sort((a, b) => b.at - a.at); S.creditNotes.sort((a, b) => b.at - a.at);
-}
-async function reloadShared() {
-  const hadSettings = !!S.settings, fresh = await db.kvGet('settings', null);
-  if (fresh) S.settings = fresh;
-  await loadShared(); await refreshClock();
-  // bar materials: stock is always the sum of the bars, whichever device cut them
-  for (const p of S.products) if (p.metal && p.active !== false) { const kg = Metal.summary(p).kg; if (Math.abs((Number(p.stock) || 0) - kg) > 0.0005) { const np = { ...p, stock: kg }; await db.put('products', np); S.products = S.products.map(k => k.id === np.id ? np : k); } }
-  if (!hadSettings || !S.settings) return;
-  applyChrome();
-  if ($('#modalRoot').children.length) S.staleView = true; else if (S.page !== 'settings') go(S.page);
-}
-async function boot() {
-  S.settings = await db.kvGet('settings', null);
-  if (!S.settings && DEMO_SHOP === 'metal') {            // customer website: a first visit opens the demo shop
-    try { const { metalDemoData } = await import('./demo-metal.mjs'); await db.importAll(metalDemoData()); S.settings = await db.kvGet('settings', null); } catch { /* fall back to the setup screen */ }
-  }
-  S.counters = await db.kvGet('counters', {});
-  S.held = await db.kvGet('held', []);
-  S.cart = await db.kvGet('cart', newCart());
-  // a restored backup can't put impossible numbers into an open or held bill
-  const num = (v, max = 1e7) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
-  const okMetal = m => m && typeof m === 'object' && Number.isInteger(m.pieces) && m.pieces > 0 && m.pieces <= 100000 && num(m.pieceMm, 100000) && Array.isArray(m.cuts) && m.cuts.length <= 200 &&
-    m.cuts.every(c => c && typeof c === 'object' && (c.barId == null || typeof c.barId === 'string') && Number.isInteger(c.pieces) && c.pieces > 0 && num(c.beforeMm, 100000) && num(c.usedMm, 100000) && num(c.afterMm, 100000) && c.afterMm <= c.beforeMm && typeof (c.code ?? '') === 'string');
-  const okLine = l => l && typeof l === 'object' && (l.metal == null || okMetal(l.metal)) && Number.isFinite(l.qty) && l.qty > 0 && l.qty <= 100000 && Number.isSafeInteger(l.pricePaise) && l.pricePaise >= 0 && l.pricePaise <= 1e10 && (l.discountPaise == null || (Number.isSafeInteger(l.discountPaise) && l.discountPaise >= 0));
-  const okCart = c => c && typeof c === 'object' && Array.isArray(c.lines) ? { ...newCart(), ...c, lines: c.lines.filter(okLine), billDiscountPaise: Number.isSafeInteger(c.billDiscountPaise) && c.billDiscountPaise >= 0 ? c.billDiscountPaise : 0 } : newCart();
-  S.cart = okCart(S.cart);
-  S.held = (Array.isArray(S.held) ? S.held : []).filter(h => h && typeof h === 'object').map(h => ({ ...h, cart: okCart(h.cart) })).slice(0, 10);
-  { const r = await db.localGet('role', null); S.role = r && typeof r === 'object' && /^[0-9a-f]{16}$/.test(r.id) ? { id: r.id } : null; }
-  await Sync.init();
-  await loadShared();
-  S.lang = S.settings?.lang || 'en';
-  $('#langSelect').value = S.lang;
-  if (!S.settings) return renderSetup();
-  await refreshClock(); await refreshGateway(); await Metal.ensureDefaults();
-  applyChrome(); go(locked() && !Sync.on() ? 'bill' : 'home');
-}
-function applyChrome() {
-  document.querySelectorAll('[data-t]').forEach(el => { el.textContent = t(el.dataset.t); });
-  const hideShop = isStaff() && !allow('bill');                       // a staff device without billing never shows whose shop it is
-  $('#brandName').textContent = (!hideShop && S.settings?.shopName) || 'Atmanirbhar';
-  $('#shopLine').textContent = S.settings && !hideShop ? `${S.settings.shopName} · ${C.REGIMES[S.settings.regime].label}${S.settings.gstin ? ' · ' + S.settings.gstin : ''}` : '';
-  document.documentElement.lang = S.lang;
-  document.querySelectorAll('.nav').forEach(b => { b.hidden = !pageAllowed(b.dataset.page) || (b.dataset.page === 'inventory' && !isMetal()); });
-}
-function go(page) {
-  if (page === 'inventory' && !isMetal()) page = 'items';
-  if (!pageAllowed(page)) page = isStaff() ? 'jobs' : 'home';
-  S.page = page;
-  document.querySelectorAll('.nav').forEach(b => b.classList.toggle('active', b.dataset.page === page));
-  document.querySelectorAll('.page').forEach(p => { p.hidden = p.id !== `page-${page}`; });
-  const pg = $(`#page-${page}`); pg.classList.remove('enter'); void pg.offsetWidth; pg.classList.add('enter');
-  $('#pageTitle').textContent = t(`nav.${page}`);
-  ({ home: renderHome, jobs: renderJobs, more: renderMore, bill: renderBill, khata: renderKhata, receipts: renderReceipts, items: renderItems, inventory: () => Metal.renderInventory($('#page-inventory')), reports: renderReports, settings: renderSettings })[page]();
-}
-document.querySelectorAll('.nav').forEach(b => b.addEventListener('click', () => S.settings && go(b.dataset.page)));
-$('#langSelect').addEventListener('change', async e => {
-  S.lang = e.target.value;
-  if (S.settings) { S.settings.lang = S.lang; await db.kvSet('settings', S.settings); applyChrome(); go(S.page); }
-});
-function netChip() { const c = $('#netChip'); c.textContent = navigator.onLine ? '● Online · data on this device' : '● Offline · billing works'; c.classList.toggle('off', !navigator.onLine); }
-addEventListener('online', netChip); addEventListener('offline', netChip); netChip();
-// Live time and date pill in the header (IST)
-function clockChip() { const c = $('#clockChip'); if (!c) return; const d = new Date(); c.textContent = new Intl.DateTimeFormat('en-IN', { timeZone: C.TZ, weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }).format(d); }
-clockChip(); setInterval(clockChip, 30000);
-
-/* ================= setup ================= */
-function settingsForm(s = {}, { quick = false } = {}) {
-  // quick = first-time setup: only the shop name and address are needed; everything else waits in a closed section.
-  return `
+    <p class="hint">The secret is stored encrypted on this phone only (Android Keystore). It is never sent anywhere except to Razorpay, and is not included in backups. Never share it.</p><div id="gwMsg"></div>`,'<button class="btn ghost" data-close>Cancel</button><button class="btn pri" id="gwSave">Check and save</button>');r("#gwSave",t).onclick=async()=>{const i=r("#gwKey",t).value.trim(),s=r("#gwSecret",t).value.trim(),o=r("#gwMsg",t);if(!xt(i))return o.innerHTML='<div class="alert bad">Key ID should start with rzp_live_ or rzp_test_.</div>';if(!Ia(s))return o.innerHTML='<div class="alert bad">The Key Secret does not look right — copy it again from Razorpay.</div>';const n=Ne();if(!n)return o.innerHTML='<div class="alert bad">Available in the Android app.</div>';r("#gwSave",t).disabled=!0,o.innerHTML='<p class="hint">Checking with Razorpay…</p>';try{const l=Dt({keyId:i,keySecret:s,http:n});await l.test();const c=await l.createQr({amountPaise:100,billRef:"SETUP-CHECK",shopName:a.settings.shopName});await l.close(c.id),await ne.set("razorpay",JSON.stringify({keyId:i,keySecret:s})),await $e(),t.close(),w("Razorpay connected ✓"),e()}catch(l){r("#gwSave",t).disabled=!1,o.innerHTML=`<div class="alert bad">${d(l.kind==="feature"?"Keys are fine, but QR Codes are not turned on for your Razorpay account yet. Ask Razorpay support to enable “QR Codes”, then try again.":l.message||"Could not connect.")}</div>`}}}function Jt(){const e=new RegExp("^"+H.barPrefix()+"-(\\d+)$","i");a.barSeq=Math.max(a.barSeqSaved||0,a.barSeq||0,...a.bars.map(t=>Number(e.exec(t.code)?.[1])||0))}async function Xt(){a.departments=await A.kvGet("departments",[]),Array.isArray(a.departments)||(a.departments=[]);for(const e of["products","customers","sales","creditNotes","khata","dayClose","bars"])a[e]=await A.all(e);a.grades=await A.kvGet("grades",[]),Array.isArray(a.grades)||(a.grades=[]),a.grades=a.grades.filter(e=>e&&typeof e=="object"&&typeof e.id=="string"&&typeof e.name=="string"&&e.name.trim()&&typeof e.density=="number"&&e.density>=500&&e.density<=25e3).map(e=>({id:e.id,name:e.name.slice(0,20),density:e.density,ratePaise:Number.isSafeInteger(e.ratePaise)&&e.ratePaise>=0?e.ratePaise:0,hsn:p.validHsn(e.hsn)?String(e.hsn):"",gstRate:p.GST_RATES.includes(e.gstRate)?e.gstRate:18})),a.bars=a.bars.filter(e=>e&&typeof e=="object"&&typeof e.id=="string"&&typeof e.code=="string"&&/^[A-Za-z0-9-]{1,12}$/.test(e.code)&&typeof e.materialId=="string"&&typeof e.lengthMm=="number"&&Number.isFinite(e.lengthMm)&&e.lengthMm>=0&&e.lengthMm<=1e5&&["stock","used","scrap","void"].includes(e.status)).map(e=>({...e,origLengthMm:typeof e.origLengthMm=="number"&&Number.isFinite(e.origLengthMm)&&e.origLengthMm>=e.lengthMm?e.origLengthMm:e.lengthMm,receivedAt:Number(e.receivedAt)||0,supplierCode:typeof e.supplierCode=="string"?e.supplierCode.slice(0,60):"",supplier:typeof e.supplier=="string"?p.cleanText(e.supplier).replace(/[<>"]/g,"").slice(0,30):"",heatNo:typeof e.heatNo=="string"?e.heatNo.replace(/[^A-Za-z0-9/ -]/g,"").slice(0,24):""})),a.products=a.products.map(e=>e&&e.metal&&!(typeof e.metal=="object"&&typeof e.metal.shape=="string"&&Array.isArray(e.metal.dims)&&e.metal.dims.every(t=>typeof t=="number"&&Number.isFinite(t))&&typeof e.metal.gradeId=="string"&&(e.metal.kind==null||typeof e.metal.kind=="string"))?{...e,metal:void 0}:e),a.barSeqSaved=Number(await A.kvGet("barSeq",0))||0,Jt(),a.sales.sort((e,t)=>t.at-e.at),a.creditNotes.sort((e,t)=>t.at-e.at)}async function ss(){const e=!!a.settings,t=await A.kvGet("settings",null);t&&(a.settings=t),await Xt(),await ct();for(const i of a.products)if(i.metal&&i.active!==!1){const s=L.summary(i).kg;if(Math.abs((Number(i.stock)||0)-s)>5e-4){const o={...i,stock:s};await A.put("products",o),a.products=a.products.map(n=>n.id===o.id?o:n)}}!e||!a.settings||(ve(),r("#modalRoot").children.length?a.staleView=!0:a.page!=="settings"&&B(a.page))}async function ns(){if(a.settings=await A.kvGet("settings",null),!a.settings&&Ua==="metal")try{const{metalDemoData:o}=await import("./demo-metal.mjs");await A.importAll(o()),a.settings=await A.kvGet("settings",null)}catch{}a.counters=await A.kvGet("counters",{}),a.held=await A.kvGet("held",[]),a.cart=await A.kvGet("cart",ce());const e=(o,n=1e7)=>typeof o=="number"&&Number.isFinite(o)&&o>=0&&o<=n,t=o=>o&&typeof o=="object"&&Number.isInteger(o.pieces)&&o.pieces>0&&o.pieces<=1e5&&e(o.pieceMm,1e5)&&Array.isArray(o.cuts)&&o.cuts.length<=200&&o.cuts.every(n=>n&&typeof n=="object"&&(n.barId==null||typeof n.barId=="string")&&Number.isInteger(n.pieces)&&n.pieces>0&&e(n.beforeMm,1e5)&&e(n.usedMm,1e5)&&e(n.afterMm,1e5)&&n.afterMm<=n.beforeMm&&typeof(n.code??"")=="string"),i=o=>o&&typeof o=="object"&&(o.metal==null||t(o.metal))&&Number.isFinite(o.qty)&&o.qty>0&&o.qty<=1e5&&Number.isSafeInteger(o.pricePaise)&&o.pricePaise>=0&&o.pricePaise<=1e10&&(o.discountPaise==null||Number.isSafeInteger(o.discountPaise)&&o.discountPaise>=0),s=o=>o&&typeof o=="object"&&Array.isArray(o.lines)?{...ce(),...o,lines:o.lines.filter(i),billDiscountPaise:Number.isSafeInteger(o.billDiscountPaise)&&o.billDiscountPaise>=0?o.billDiscountPaise:0}:ce();a.cart=s(a.cart),a.held=(Array.isArray(a.held)?a.held:[]).filter(o=>o&&typeof o=="object").map(o=>({...o,cart:s(o.cart)})).slice(0,10);{const o=await A.localGet("role",null);a.role=o&&typeof o=="object"&&/^[0-9a-f]{16}$/.test(o.id)?{id:o.id}:null}if(await H.init(),await Xt(),a.lang=a.settings?.lang||"en",r("#langSelect").value=a.lang,!a.settings)return is();await ct(),await $e(),await L.ensureDefaults(),ve(),B(fe()&&!H.on()?"bill":"home")}function ve(){document.querySelectorAll("[data-t]").forEach(t=>{t.textContent=S(t.dataset.t)});const e=be()&&!Qt("bill");r("#brandName").textContent=!e&&a.settings?.shopName||"Atmanirbhar",r("#shopLine").textContent=a.settings&&!e?`${a.settings.shopName} · ${p.REGIMES[a.settings.regime].label}${a.settings.gstin?" · "+a.settings.gstin:""}`:"",document.documentElement.lang=a.lang,document.querySelectorAll(".nav").forEach(t=>{t.hidden=!ut(t.dataset.page)||t.dataset.page==="inventory"&&!E()})}function B(e){e==="inventory"&&!E()&&(e="items"),ut(e)||(e=be()?"jobs":"home"),a.page=e,document.querySelectorAll(".nav").forEach(i=>i.classList.toggle("active",i.dataset.page===e)),document.querySelectorAll(".page").forEach(i=>{i.hidden=i.id!==`page-${e}`});const t=r(`#page-${e}`);t.classList.remove("enter"),t.offsetWidth,t.classList.add("enter"),r("#pageTitle").textContent=S(`nav.${e}`),{home:yt,jobs:Zt,more:cs,bill:Ee,khata:ye,receipts:Rt,items:X,inventory:()=>L.renderInventory(r("#page-inventory")),reports:xe,settings:ka}[e]()}document.querySelectorAll(".nav").forEach(e=>e.addEventListener("click",()=>a.settings&&B(e.dataset.page))),r("#langSelect").addEventListener("change",async e=>{a.lang=e.target.value,a.settings&&(a.settings.lang=a.lang,await A.kvSet("settings",a.settings),ve(),B(a.page))});function vt(){const e=r("#netChip");e.textContent=navigator.onLine?"● Online · data on this device":"● Offline · billing works",e.classList.toggle("off",!navigator.onLine)}addEventListener("online",vt),addEventListener("offline",vt),vt();function ea(){const e=r("#clockChip");if(!e)return;const t=new Date;e.textContent=new Intl.DateTimeFormat("en-IN",{timeZone:p.TZ,weekday:"short",day:"numeric",month:"short",hour:"numeric",minute:"2-digit"}).format(t)}ea(),setInterval(ea,3e4);function ta(e={},{quick:t=!1}={}){return`
   <div class="card"><h2>Shop details</h2>
-    <label>Shop name${quick ? ' *' : ' (as on GST registration)'}<input id="f_shopName" maxlength="80" value="${esc(s.shopName)}" required></label>
-    <label>Full address${quick ? ' *' : ''}<textarea id="f_address" rows="2" maxlength="250">${esc(s.address)}</textarea></label>
+    <label>Shop name${t?" *":" (as on GST registration)"}<input id="f_shopName" maxlength="80" value="${d(e.shopName)}" required></label>
+    <label>Full address${t?" *":""}<textarea id="f_address" rows="2" maxlength="250">${d(e.address)}</textarea></label>
     <div class="grid2">
-      <label>State<select id="f_state">${stateOptions(s.stateCode || '24')}</select></label>
-      <label>Phone${quick ? ' (optional)' : ''}<input id="f_phone" type="tel" inputmode="numeric" maxlength="14" value="${esc(s.phone)}"></label>
+      <label>State<select id="f_state">${lt(e.stateCode||"24")}</select></label>
+      <label>Phone${t?" (optional)":""}<input id="f_phone" type="tel" inputmode="numeric" maxlength="14" value="${d(e.phone)}"></label>
     </div>
-    ${quick ? `</div><details class="morefields"><summary>More details — GST, UPI, FSSAI, printer <span>optional · you can add these later in Settings</span></summary><div class="card">` : ''}
-    <label>FSSAI licence / registration no. (14 digits — required on bills if you sell food)<input id="f_fssai" inputmode="numeric" maxlength="14" value="${esc(s.fssai || '')}"></label>
+    ${t?'</div><details class="morefields"><summary>More details — GST, UPI, FSSAI, printer <span>optional · you can add these later in Settings</span></summary><div class="card">':""}
+    <label>FSSAI licence / registration no. (14 digits — required on bills if you sell food)<input id="f_fssai" inputmode="numeric" maxlength="14" value="${d(e.fssai||"")}"></label>
   </div>
   <div class="card"><h2>GST</h2>
-    <label>GST registration<select id="f_regime">${Object.entries(C.REGIMES).map(([k, v]) => `<option value="${k}"${(s.regime || (quick ? 'unregistered' : 'regular')) === k ? ' selected' : ''}>${v.label}</option>`).join('')}</select></label>
+    <label>GST registration<select id="f_regime">${Object.entries(p.REGIMES).map(([i,s])=>`<option value="${i}"${(e.regime||(t?"unregistered":"regular"))===i?" selected":""}>${s.label}</option>`).join("")}</select></label>
     <p class="hint">Regular → Tax Invoice with CGST/SGST or IGST. Composition → Bill of Supply, no tax shown. Not registered (turnover below the limit) → simple bill.</p>
     <div id="gstFields">
-      <label>GSTIN<input id="f_gstin" maxlength="15" autocapitalize="characters" value="${esc(s.gstin)}" placeholder="24ABCDE1234F1Z5"></label>
-      <label class="row" style="color:var(--ink)"><input type="checkbox" id="f_turnover" style="width:auto;min-height:auto"${s.turnoverAbove5Cr ? ' checked' : ''}> Annual turnover above ₹5 crore (6-digit HSN on all bills, e-invoice for B2B)</label>
+      <label>GSTIN<input id="f_gstin" maxlength="15" autocapitalize="characters" value="${d(e.gstin)}" placeholder="24ABCDE1234F1Z5"></label>
+      <label class="row" style="color:var(--ink)"><input type="checkbox" id="f_turnover" style="width:auto;min-height:auto"${e.turnoverAbove5Cr?" checked":""}> Annual turnover above ₹5 crore (6-digit HSN on all bills, e-invoice for B2B)</label>
     </div>
   </div>
   <div class="card"><h2>UPI</h2>
-    <label>Your UPI ID (VPA)<input id="f_vpa" maxlength="80" autocapitalize="none" value="${esc(s.upiVpa)}" placeholder="shopname@okaxis"></label>
-    <label>Name shown in customer's UPI app<input id="f_upiName" maxlength="50" value="${esc(s.upiName || s.shopName)}"></label>
-    <label class="row" style="color:var(--ink)"><input type="checkbox" id="f_merchant" style="width:auto;min-height:auto"${s.merchantUpi ? ' checked' : ''}> This is a merchant / business UPI ID (from my bank or PhonePe/Paytm/GPay for Business)</label>
-    <label>Merchant category code (optional, e.g. 5411 grocery)<input id="f_mcc" inputmode="numeric" maxlength="4" value="${esc(s.mcc || '')}"></label>
+    <label>Your UPI ID (VPA)<input id="f_vpa" maxlength="80" autocapitalize="none" value="${d(e.upiVpa)}" placeholder="shopname@okaxis"></label>
+    <label>Name shown in customer's UPI app<input id="f_upiName" maxlength="50" value="${d(e.upiName||e.shopName)}"></label>
+    <label class="row" style="color:var(--ink)"><input type="checkbox" id="f_merchant" style="width:auto;min-height:auto"${e.merchantUpi?" checked":""}> This is a merchant / business UPI ID (from my bank or PhonePe/Paytm/GPay for Business)</label>
+    <label>Merchant category code (optional, e.g. 5411 grocery)<input id="f_mcc" inputmode="numeric" maxlength="4" value="${d(e.mcc||"")}"></label>
     <p class="hint">Use a business UPI ID for shop sales — banks may limit personal UPI IDs that receive many payments. UPI to merchants has no MDR charge.</p>
   </div>
   <div class="card"><h2>Bills</h2>
     <div class="grid2">
-      <label>Invoice prefix (max 4 letters)<input id="f_prefix" maxlength="4" value="${esc(s.invoicePrefix || 'INV')}"></label>
-      <label>Credit note prefix<input id="f_cnprefix" maxlength="4" value="${esc(s.cnPrefix || 'CN')}"></label>
+      <label>Invoice prefix (max 4 letters)<input id="f_prefix" maxlength="4" value="${d(e.invoicePrefix||"INV")}"></label>
+      <label>Credit note prefix<input id="f_cnprefix" maxlength="4" value="${d(e.cnPrefix||"CN")}"></label>
     </div>
     <p class="hint">Numbers look like INV/26-27/000001 and restart every 1 April (financial year), as GST Rule 46 requires.</p>
-    <label>Printer paper<select id="f_paper"><option value="w58"${s.paper === 'w58' ? ' selected' : ''}>58 mm thermal (2 inch)</option><option value="w80"${(s.paper || 'w80') === 'w80' ? ' selected' : ''}>80 mm thermal (3 inch)</option><option value="a4"${s.paper === 'a4' ? ' selected' : ''}>A4</option></select></label>
-    <label>Bill footer<input id="f_footer" maxlength="120" value="${esc(s.footer ?? 'Thank you! Visit again.')}"></label>
-  </div>${quick ? '</details>' : ''}`;
-}
-function wireSettingsForm(root) {
-  const sync = () => { $('#gstFields', root).hidden = $('#f_regime', root).value === 'unregistered'; };
-  $('#f_regime', root).addEventListener('change', sync); sync();
-}
-function readSettingsForm(root, base = {}) {
-  const v = id => $(id, root).value.trim();
-  const s = { ...base, shopName: v('#f_shopName'), address: v('#f_address'), stateCode: v('#f_state'), phone: v('#f_phone'), fssai: v('#f_fssai'),
-    regime: v('#f_regime'), gstin: v('#f_gstin').toUpperCase(), turnoverAbove5Cr: $('#f_turnover', root).checked,
-    upiVpa: v('#f_vpa'), upiName: v('#f_upiName'), merchantUpi: $('#f_merchant', root).checked, mcc: v('#f_mcc'),
-    invoicePrefix: C.cleanPrefix(v('#f_prefix')) || 'INV', cnPrefix: C.cleanPrefix(v('#f_cnprefix')) || 'CN',
-    paper: v('#f_paper'), footer: v('#f_footer'), lang: S.lang };
-  const errs = [];
-  if (!s.shopName) errs.push('Enter the shop name.');
-  if (!s.address) errs.push('Enter the shop address (required on every bill).');
-  if (s.regime !== 'unregistered') {
-    const g = C.validateGstin(s.gstin);
-    if (!g.ok) errs.push(g.error);
-    else if (g.stateCode !== s.stateCode) errs.push(`GSTIN state code ${g.stateCode} does not match the selected state ${s.stateCode}.`);
-  } else { s.gstin = ''; s.turnoverAbove5Cr = false; }
-  if (s.fssai && !/^\d{14}$/.test(s.fssai)) errs.push('FSSAI number must be 14 digits.');
-  if (s.upiVpa && !C.validateVpa(s.upiVpa)) errs.push('UPI ID looks wrong — it should look like name@bank.');
-  if (s.mcc && !/^\d{4}$/.test(s.mcc)) errs.push('Merchant category code must be 4 digits.');
-  if (s.invoicePrefix === s.cnPrefix) errs.push('Invoice and credit note prefixes must be different.');
-  if (s.upiVpa && !s.upiName) s.upiName = s.shopName;
-  return { s, errs };
-}
-function renderSetup() {
-  document.querySelector('.rail').hidden = true;
-  $('#pageTitle').textContent = 'Set up your shop';
-  document.querySelectorAll('.page').forEach(p => { p.hidden = p.id !== 'page-settings'; });
-  const p = $('#page-settings');
-  p.innerHTML = `<div class="setup">${IOS && !standalone() ? `<div class="alert warn"><b>First add this app to your Home Screen.</b> In Safari tap the <b>Share</b> button (the square with an arrow), then <b>Add to Home Screen</b>, then open Atmanirbhar from the new icon and set up the shop there. A shop set up here in Safari does not move to the Home Screen app, and Safari may clear it if unused for a week.</div>` : ''}<div class="alert ok">Welcome! Just your shop name and address to start — it takes a few seconds. Everything is saved on this device and works without internet.</div>
+    <label>Printer paper<select id="f_paper"><option value="w58"${e.paper==="w58"?" selected":""}>58 mm thermal (2 inch)</option><option value="w80"${(e.paper||"w80")==="w80"?" selected":""}>80 mm thermal (3 inch)</option><option value="a4"${e.paper==="a4"?" selected":""}>A4</option></select></label>
+    <label>Bill footer<input id="f_footer" maxlength="120" value="${d(e.footer??"Thank you! Visit again.")}"></label>
+  </div>${t?"</details>":""}`}function aa(e){const t=()=>{r("#gstFields",e).hidden=r("#f_regime",e).value==="unregistered"};r("#f_regime",e).addEventListener("change",t),t()}function sa(e,t={}){const i=n=>r(n,e).value.trim(),s={...t,shopName:i("#f_shopName"),address:i("#f_address"),stateCode:i("#f_state"),phone:i("#f_phone"),fssai:i("#f_fssai"),regime:i("#f_regime"),gstin:i("#f_gstin").toUpperCase(),turnoverAbove5Cr:r("#f_turnover",e).checked,upiVpa:i("#f_vpa"),upiName:i("#f_upiName"),merchantUpi:r("#f_merchant",e).checked,mcc:i("#f_mcc"),invoicePrefix:p.cleanPrefix(i("#f_prefix"))||"INV",cnPrefix:p.cleanPrefix(i("#f_cnprefix"))||"CN",paper:i("#f_paper"),footer:i("#f_footer"),lang:a.lang},o=[];if(s.shopName||o.push("Enter the shop name."),s.address||o.push("Enter the shop address (required on every bill)."),s.regime!=="unregistered"){const n=p.validateGstin(s.gstin);n.ok?n.stateCode!==s.stateCode&&o.push(`GSTIN state code ${n.stateCode} does not match the selected state ${s.stateCode}.`):o.push(n.error)}else s.gstin="",s.turnoverAbove5Cr=!1;return s.fssai&&!/^\d{14}$/.test(s.fssai)&&o.push("FSSAI number must be 14 digits."),s.upiVpa&&!p.validateVpa(s.upiVpa)&&o.push("UPI ID looks wrong — it should look like name@bank."),s.mcc&&!/^\d{4}$/.test(s.mcc)&&o.push("Merchant category code must be 4 digits."),s.invoicePrefix===s.cnPrefix&&o.push("Invoice and credit note prefixes must be different."),s.upiVpa&&!s.upiName&&(s.upiName=s.shopName),{s,errs:o}}function is(){document.querySelector(".rail").hidden=!0,r("#pageTitle").textContent="Set up your shop",document.querySelectorAll(".page").forEach(t=>{t.hidden=t.id!=="page-settings"});const e=r("#page-settings");e.innerHTML=`<div class="setup">${ue&&!Je()?'<div class="alert warn"><b>First add this app to your Home Screen.</b> In Safari tap the <b>Share</b> button (the square with an arrow), then <b>Add to Home Screen</b>, then open Atmanirbhar from the new icon and set up the shop there. A shop set up here in Safari does not move to the Home Screen app, and Safari may clear it if unused for a week.</div>':""}<div class="alert ok">Welcome! Just your shop name and address to start — it takes a few seconds. Everything is saved on this device and works without internet.</div>
     <p class="hint" style="text-align:center">Independent app — not affiliated with, endorsed by or operated by the Government of India.</p>
-    <div class="card"${ONLY_SHOP_TYPE ? ' hidden' : ''}><h2>Type of shop</h2><label>What kind of shop is this?<select id="f_type"><option value="retail"${DEFAULT_SHOP_TYPE === 'metal' ? '' : ' selected'}>General / kirana / retail shop</option><option value="metal"${DEFAULT_SHOP_TYPE === 'metal' ? ' selected' : ''}>Metal cutting — bars, pipes and plates cut to size</option></select></label>
+    <div class="card"${Ba?" hidden":""}><h2>Type of shop</h2><label>What kind of shop is this?<select id="f_type"><option value="retail"${Bt==="metal"?"":" selected"}>General / kirana / retail shop</option><option value="metal"${Bt==="metal"?" selected":""}>Metal cutting — bars, pipes and plates cut to size</option></select></label>
       <p class="hint">You can change this later in Settings.</p></div>
-    ${settingsForm({}, { quick: true })}
+    ${ta({},{quick:!0})}
     <div class="card"><label class="row" style="color:var(--ink)"><input type="checkbox" id="f_samples" checked style="width:auto;min-height:auto"> Add sample items to try (you can delete them later)</label></div>
     <div id="setupErr"></div><button class="btn pri big" style="width:100%" id="setupSave">Start billing</button>
-    <button class="btn ghost" style="width:100%;margin-top:10px" id="setupJoin">Already use Atmanirbhar on another device? Join that shop with a code</button></div>`;
-  wireSettingsForm(p);
-  $('#setupJoin').onclick = () => Sync.join();
-  $('#setupSave').onclick = async () => {
-    const { s, errs } = readSettingsForm(p);
-    $('#setupErr').innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join('');
-    if (errs.length && !errs.every(e => /shop name|shop address/i.test(e))) { const d = $('.morefields', p); if (d) d.open = true; }
-    if (errs.length) return;
-    s.createdAt = Date.now(); s.shopType = $('#f_type').value === 'metal' ? 'metal' : 'retail';
-    s.gstChecked = s.regime !== 'unregistered' || !!$('.morefields', p)?.open;
-    await db.kvSet('settings', s); S.settings = s; await Metal.ensureDefaults();
-    if ($('#f_samples').checked) { if (isMetal()) await Metal.addSamples(); else for (const pr of sampleProducts()) { await db.put('products', pr); S.products.push(pr); } }
-    document.querySelector('.rail').hidden = false;
-    applyChrome(); go(locked() ? 'bill' : 'home');
-  };
-}
-function sampleProducts() {
-  // Indicative GST 2.0 rates — confirm each item's HSN and rate with your CA.
-  const P = (name, localName, hsn, gstRate, mrp, price, unit, category, barcode = '') => ({ id: uid(), name, localName, hsn, gstRate, cessRate: 0,
-    mrpPaise: mrp ? mrp * 100 : null, pricePaise: Math.round(price * 100), priceIncludesTax: true, unit, stock: unit === 'KGS' ? 50 : 24, lowStock: unit === 'KGS' ? 5 : 5, category, barcode, active: true });
-  return [
-    P('Wheat Atta 5 kg (packed)', 'गेहूं आटा', '1101', 5, 290, 275, 'PAC', 'Grocery', '8900000000017'),
-    P('Rice (loose)', 'चावल', '1006', 0, 0, 52, 'KGS', 'Grocery'),
-    P('Sugar (loose)', 'चीनी', '1701', 5, 0, 46, 'KGS', 'Grocery'),
-    P('Toor Dal 1 kg (packed)', 'तूर दाल', '0713', 5, 180, 170, 'PAC', 'Grocery', '8900000000024'),
-    P('Salt 1 kg', 'नमक', '2501', 0, 28, 28, 'PAC', 'Grocery', '8900000000031'),
-    P('Sunflower Oil 1 L', 'तेल', '1512', 5, 165, 155, 'BTL', 'Grocery', '8900000000048'),
-    P('Milk 500 ml pouch', 'दूध', '0401', 0, 34, 34, 'PAC', 'Dairy', '8900000000055'),
-    P('Biscuits 100 g', 'बिस्कुट', '1905', 5, 10, 10, 'PAC', 'Snacks', '8900000000062'),
-    P('Namkeen 200 g', 'नमकीन', '2106', 5, 55, 50, 'PAC', 'Snacks', '8900000000079'),
-    P('Soft drink 750 ml', 'कोल्ड ड्रिंक', '2202', 40, 45, 45, 'BTL', 'Drinks', '8900000000086'),
-    P('Toothpaste 150 g', 'टूथपेस्ट', '3306', 5, 99, 95, 'PCS', 'Personal care', '8900000000093'),
-    P('Bath soap 100 g', 'साबुन', '3401', 5, 40, 38, 'PCS', 'Personal care', '8900000000109'),
-    P('Detergent powder 1 kg', 'सर्फ़', '3402', 18, 120, 115, 'PAC', 'Home care', '8900000000116')
-  ];
-}
-
-/* ================= home dashboard (Vyapar/Khatabook-style: today, dues, quick actions) ================= */
-const CAT_ICON = { grocery: '🌾', kirana: '🌾', dairy: '🥛', milk: '🥛', snacks: '🍪', drinks: '🥤', beverages: '🥤', 'personal care': '🧴', 'home care': '🧽',
-  fruits: '🍎', vegetables: '🥦', sabzi: '🥦', medicine: '💊', pharmacy: '💊', stationery: '✏️', bakery: '🍞', sweets: '🍬', masala: '🌶️', spices: '🌶️',
-  oil: '🫙', rice: '🍚', dal: '🫘', pulses: '🫘', frozen: '🧊', baby: '🍼', pooja: '🪔', hardware: '🔧', electrical: '💡', mobile: '📱', general: '🛍️' };
-const AVATAR_COLORS = ['#e0f2ec', '#fdecd6', '#e3ecfb', '#f6e1ef', '#e9e4fb', '#fbe7e1', '#e2f3f7', '#eef3dc'];
-const hashIdx = (str, n) => [...String(str)].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7) % n;
-const catIcon = cat => CAT_ICON[String(cat || '').toLowerCase()] || null;
-function avatar(label, cat) {
-  const icon = catIcon(cat);
-  const initials = String(label || '?').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase();
-  return `<span class="avatar" style="background:${AVATAR_COLORS[hashIdx(cat || label, AVATAR_COLORS.length)]}">${icon || esc(initials)}</span>`;
-}
-function renderHome() {
-  const p = $('#page-home'), today = C.istDate();
-  const todaySales = S.sales.filter(s => C.istDate(s.at) === today);
-  const sum = C.salesSummary(todaySales, S.creditNotes.filter(c => C.istDate(c.at) === today));
-  const dues = S.customers.filter(c => !c.deleted).map(c => balanceOf(c.id)).filter(b => b > 0);
-  const toCollect = dues.reduce((a, b) => a + b, 0);
-  const low = S.products.filter(x => x.active !== false && x.stock <= (x.lowStock || 0)).length;
-  const backupOld = !S.settings.lastBackup || Date.now() - S.settings.lastBackup > 7 * 864e5;
-  const recent = S.sales.slice(0, 5);
-  const hour = Number(new Intl.DateTimeFormat('en-IN', { timeZone: C.TZ, hour: 'numeric', hour12: false }).format(new Date()));
-  p.innerHTML = `<div class="home">${locked() ? `<div class="alert warn">${!Sync.on() ? 'This app is not activated yet.' : 'Your subscription has ended or is paused.'} New bills are off. <button class="btn sm" data-go="bill">${!Sync.on() ? 'Enter activation code' : 'See details'}</button></div>` : ''}
-    <div class="hello"><div><div class="hint">${esc(new Intl.DateTimeFormat('en-IN', { timeZone: C.TZ, weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()))}</div>
-      <h2>${esc(t('namaste'))} 🙏 <span>${esc(S.settings.shopName)}</span></h2></div>
-      <button class="btn pri big newbill" data-go="bill">＋ ${esc(t('newBill'))}</button></div>
+    <button class="btn ghost" style="width:100%;margin-top:10px" id="setupJoin">Already use Atmanirbhar on another device? Join that shop with a code</button></div>`,aa(e),r("#setupJoin").onclick=()=>H.join(),r("#setupSave").onclick=async()=>{const{s:t,errs:i}=sa(e);if(r("#setupErr").innerHTML=i.map(s=>`<div class="alert bad">${d(s)}</div>`).join(""),i.length&&!i.every(s=>/shop name|shop address/i.test(s))){const s=r(".morefields",e);s&&(s.open=!0)}if(!i.length){if(t.createdAt=Date.now(),t.shopType=r("#f_type").value==="metal"?"metal":"retail",t.gstChecked=t.regime!=="unregistered"||!!r(".morefields",e)?.open,await A.kvSet("settings",t),a.settings=t,await L.ensureDefaults(),r("#f_samples").checked)if(E())await L.addSamples();else for(const s of os())await A.put("products",s),a.products.push(s);document.querySelector(".rail").hidden=!1,ve(),B(fe()?"bill":"home")}}}function os(){const e=(t,i,s,o,n,l,c,u,b="")=>({id:U(),name:t,localName:i,hsn:s,gstRate:o,cessRate:0,mrpPaise:n?n*100:null,pricePaise:Math.round(l*100),priceIncludesTax:!0,unit:c,stock:c==="KGS"?50:24,lowStock:5,category:u,barcode:b,active:!0});return[e("Wheat Atta 5 kg (packed)","गेहूं आटा","1101",5,290,275,"PAC","Grocery","8900000000017"),e("Rice (loose)","चावल","1006",0,0,52,"KGS","Grocery"),e("Sugar (loose)","चीनी","1701",5,0,46,"KGS","Grocery"),e("Toor Dal 1 kg (packed)","तूर दाल","0713",5,180,170,"PAC","Grocery","8900000000024"),e("Salt 1 kg","नमक","2501",0,28,28,"PAC","Grocery","8900000000031"),e("Sunflower Oil 1 L","तेल","1512",5,165,155,"BTL","Grocery","8900000000048"),e("Milk 500 ml pouch","दूध","0401",0,34,34,"PAC","Dairy","8900000000055"),e("Biscuits 100 g","बिस्कुट","1905",5,10,10,"PAC","Snacks","8900000000062"),e("Namkeen 200 g","नमकीन","2106",5,55,50,"PAC","Snacks","8900000000079"),e("Soft drink 750 ml","कोल्ड ड्रिंक","2202",40,45,45,"BTL","Drinks","8900000000086"),e("Toothpaste 150 g","टूथपेस्ट","3306",5,99,95,"PCS","Personal care","8900000000093"),e("Bath soap 100 g","साबुन","3401",5,40,38,"PCS","Personal care","8900000000109"),e("Detergent powder 1 kg","सर्फ़","3402",18,120,115,"PAC","Home care","8900000000116")]}const rs={grocery:"🌾",kirana:"🌾",dairy:"🥛",milk:"🥛",snacks:"🍪",drinks:"🥤",beverages:"🥤","personal care":"🧴","home care":"🧽",fruits:"🍎",vegetables:"🥦",sabzi:"🥦",medicine:"💊",pharmacy:"💊",stationery:"✏️",bakery:"🍞",sweets:"🍬",masala:"🌶️",spices:"🌶️",oil:"🫙",rice:"🍚",dal:"🫘",pulses:"🫘",frozen:"🧊",baby:"🍼",pooja:"🪔",hardware:"🔧",electrical:"💡",mobile:"📱",general:"🛍️"},na=["#e0f2ec","#fdecd6","#e3ecfb","#f6e1ef","#e9e4fb","#fbe7e1","#e2f3f7","#eef3dc"],ls=(e,t)=>[...String(e)].reduce((i,s)=>i*31+s.charCodeAt(0)>>>0,7)%t,gt=e=>rs[String(e||"").toLowerCase()]||null;function _e(e,t){const i=gt(t),s=String(e||"?").trim().split(/\s+/).slice(0,2).map(o=>o[0]).join("").toUpperCase();return`<span class="avatar" style="background:${na[ls(t||e,na.length)]}">${i||d(s)}</span>`}function yt(){const e=r("#page-home"),t=p.istDate(),i=a.sales.filter(h=>p.istDate(h.at)===t),s=p.salesSummary(i,a.creditNotes.filter(h=>p.istDate(h.at)===t)),o=a.customers.filter(h=>!h.deleted).map(h=>Y(h.id)).filter(h=>h>0),n=o.reduce((h,y)=>h+y,0),l=a.products.filter(h=>h.active!==!1&&h.stock<=(h.lowStock||0)).length,c=!a.settings.lastBackup||Date.now()-a.settings.lastBackup>7*864e5,u=a.sales.slice(0,5),b=Number(new Intl.DateTimeFormat("en-IN",{timeZone:p.TZ,hour:"numeric",hour12:!1}).format(new Date));e.innerHTML=`<div class="home">${fe()?`<div class="alert warn">${H.on()?"Your subscription has ended or is paused.":"This app is not activated yet."} New bills are off. <button class="btn sm" data-go="bill">${H.on()?"See details":"Enter activation code"}</button></div>`:""}
+    <div class="hello"><div><div class="hint">${d(new Intl.DateTimeFormat("en-IN",{timeZone:p.TZ,weekday:"long",day:"numeric",month:"long"}).format(new Date))}</div>
+      <h2>${d(S("namaste"))} 🙏 <span>${d(a.settings.shopName)}</span></h2></div>
+      <button class="btn pri big newbill" data-go="bill">＋ ${d(S("newBill"))}</button></div>
     <div class="hero card">
-      <div class="hero-main"><span>${esc(t('todaySales'))}</span><b class="num">${money(sum.net)}</b><small>${sum.count} ${esc(sum.count === 1 && S.lang === 'en' ? 'bill' : t('bills'))}${hour < 10 && !sum.count ? ' · Shubh din!' : ''}</small></div>
-      <div class="hero-split">${['cash', 'upi', 'card', 'udhaar'].map(k => `<div><span>${{ cash: '💵', upi: '📱', card: '💳', udhaar: '📒' }[k]} ${esc(MODE_LABEL(k))}</span><b class="num">${money(sum.modes[k] || 0)}</b></div>`).join('')}</div>
+      <div class="hero-main"><span>${d(S("todaySales"))}</span><b class="num">${v(s.net)}</b><small>${s.count} ${d(s.count===1&&a.lang==="en"?"bill":S("bills"))}${b<10&&!s.count?" · Shubh din!":""}</small></div>
+      <div class="hero-split">${["cash","upi","card","udhaar"].map(h=>`<div><span>${{cash:"💵",upi:"📱",card:"💳",udhaar:"📒"}[h]} ${d(oe(h))}</span><b class="num">${v(s.modes[h]||0)}</b></div>`).join("")}</div>
     </div>
     <div class="tiles2">
-      <button class="card tile-due" data-go="khata"><span>${esc(t('toCollect'))}</span><b class="num owes">${money(toCollect)}</b><small>${plural(dues.length, 'customer')} ›</small></button>
-      <button class="card tile-low" data-lowstock><span>${esc(t('lowStock'))}</span><b class="${low ? 'owes' : 'clear'}">${low}</b><small>${low === 1 ? 'item' : 'items'} ›</small></button>
+      <button class="card tile-due" data-go="khata"><span>${d(S("toCollect"))}</span><b class="num owes">${v(n)}</b><small>${Ae(o.length,"customer")} ›</small></button>
+      <button class="card tile-low" data-lowstock><span>${d(S("lowStock"))}</span><b class="${l?"owes":"clear"}">${l}</b><small>${l===1?"item":"items"} ›</small></button>
     </div>
     <div class="quick">
-      <button data-go="bill"><span>🛒</span>${esc(t('newBill'))}</button>
-      <button data-act="receive"><span>💰</span>${esc(t('receive'))}</button>
-      <button data-act="additem"><span>${isMetal() ? '📥' : '📦'}</span>${esc(isMetal() ? 'Receive material' : t('addItem'))}</button>
-      <button data-go="receipts"><span>🧾</span>${esc(t('nav.receipts'))}</button>
+      <button data-go="bill"><span>🛒</span>${d(S("newBill"))}</button>
+      <button data-act="receive"><span>💰</span>${d(S("receive"))}</button>
+      <button data-act="additem"><span>${E()?"📥":"📦"}</span>${d(E()?"Receive material":S("addItem"))}</button>
+      <button data-go="receipts"><span>🧾</span>${d(S("nav.receipts"))}</button>
     </div>
-    ${S.settings.regime === 'unregistered' && !S.settings.gstChecked ? `<div class="nudge warn nudge-row"><button data-go="settings">🧾 <b>Registered for GST?</b> Add your GSTIN in Settings so your bills show GST ›</button><button class="btn sm" id="gstNo">Not registered</button></div>` : ''}
-    ${(() => { const p = S.plan; if (!p) return ''; const now = Math.max(Date.now(), S.licenceNow || 0), on = planActive(p, now), days = p.until ? Math.ceil((p.until * 1000 - now) / 864e5) : null;
-      return !on ? `<button class="nudge warn" data-go="settings">⏸ <b>Subscription ${p.status === 'suspended' ? 'paused' : 'ended'}</b> — billing keeps working; syncing and extra features are off until it is renewed ›</button>`
-        : days != null && days <= 7 ? `<button class="nudge warn" data-go="settings">⭐ <b>Subscription ends ${days <= 0 ? 'today' : 'in ' + days + ' day' + (days === 1 ? '' : 's')}</b> — renew with your provider to keep your features ›</button>` : ''; })()}
-    ${!S.settings.upiVpa ? `<button class="nudge" data-go="settings">📱 <b>Add your UPI ID</b> to show a payment QR on every bill ›</button>` : ''}
+    ${a.settings.regime==="unregistered"&&!a.settings.gstChecked?'<div class="nudge warn nudge-row"><button data-go="settings">🧾 <b>Registered for GST?</b> Add your GSTIN in Settings so your bills show GST ›</button><button class="btn sm" id="gstNo">Not registered</button></div>':""}
+    ${(()=>{const h=a.plan;if(!h)return"";const y=Math.max(Date.now(),a.licenceNow||0),I=qe(h,y),P=h.until?Math.ceil((h.until*1e3-y)/864e5):null;return I?P!=null&&P<=7?`<button class="nudge warn" data-go="settings">⭐ <b>Subscription ends ${P<=0?"today":"in "+P+" day"+(P===1?"":"s")}</b> — renew with your provider to keep your features ›</button>`:"":`<button class="nudge warn" data-go="settings">⏸ <b>Subscription ${h.status==="suspended"?"paused":"ended"}</b> — billing keeps working; syncing and extra features are off until it is renewed ›</button>`})()}
+    ${a.settings.upiVpa?"":'<button class="nudge" data-go="settings">📱 <b>Add your UPI ID</b> to show a payment QR on every bill ›</button>'}
 
-    ${backupOld ? `<button class="nudge warn" data-act="backup">💾 <b>Backup your data</b> — ${S.settings.lastBackup ? 'last backup over a week ago' : 'never backed up'} ›</button>` : ''}
-    <div class="section"><div class="row"><h2 class="grow" style="margin:0">${esc(t('recent'))}</h2><button class="btn sm ghost" data-go="receipts">All ›</button></div>
-      <div class="list" style="margin-top:10px">${recent.map(s => receiptRow(s, 'invoice')).join('') || '<div class="empty">No bills yet today. Tap “New bill” to start.</div>'}</div></div>
-  </div>`;
-  p.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
-  $('#gstNo', p)?.addEventListener('click', async () => { S.settings.gstChecked = true; await db.kvSet('settings', S.settings); renderHome(); });
-  $('[data-lowstock]', p).onclick = () => { S.itemsFilter = ':low'; go('items'); };
-  $('[data-act="receive"]', p).onclick = () => pickCustomer(id => { if (id) receivePayment(customerById(id)); });
-  $('[data-act="additem"]', p).onclick = () => (isMetal() ? Metal.receiveModal() : productModal({}));
-  $('[data-act="backup"]', p)?.addEventListener('click', backupNow);
-  wireReceiptRows(p);
-}
-function renderMore() {
-  const p = $('#page-more');
-  const tile = (go, icon, title, sub) => !pageAllowed(go) ? '' : `<button class="more-tile card" data-go="${go}"><span class="mi">${icon}</span><span><b>${esc(title)}</b><small>${esc(sub)}</small></span>›</button>`;
-  p.innerHTML = `<div class="more">
-    ${isMetal() ? tile('inventory', '📥', t('nav.inventory'), 'Full bars, leftover pieces, receive material') : ''}
-    ${tile('items', '📦', t('nav.items'), isMetal() ? 'Materials, rates, grades, import from Miracle' : 'Prices, MRP, stock, barcodes, CSV import')}
-    ${tile('reports', '📊', t('nav.reports'), 'Sales, GST, day close, GSTR-1 files')}
-    ${tile('settings', '⚙️', t('nav.settings'), 'Shop, GST, UPI ID, printer, backup')}
-    ${isStaff() ? '' : `<button class="more-tile card" id="morePlan"><span class="mi">⭐</span><span><b>Your plan</b><small>${!S.plan ? 'Not connected to a subscription' : isPro() ? 'Subscription active' + (S.plan.until ? ' · till ' + esc(C.gstDate(S.plan.until * 1000)) : '') : 'Subscription paused or ended'}</small></span>›</button>
-    <button class="more-tile card" id="moreBackup"><span class="mi">💾</span><span><b>Backup now</b><small>${esc(S.settings.lastBackup ? 'Last: ' + C.displayDateTime(S.settings.lastBackup) : 'Never backed up')}</small></span>›</button>`}
-    ${!NATIVE && !DESKTOP && !standalone() && !isStaff() ? `<button class="more-tile card" id="moreInstall"><span class="mi">💻</span><span><b>${IOS ? 'Add to Home Screen' : 'Install on this computer'}</b><small>${IOS ? 'Own icon, full screen · works without internet' : 'Own window and desktop icon · works without internet'}</small></span>›</button>` : ''}
-    ${updateUrl() ? `<button class="more-tile card" id="moreUpdate"><span class="mi">⬇️</span><span><b>Check for updates</b><small>This is version ${esc(APP_VERSION)}</small></span>›</button>` : `<p class="hint" style="text-align:center">Version ${esc(APP_VERSION)}</p>`}
+    ${c?`<button class="nudge warn" data-act="backup">💾 <b>Backup your data</b> — ${a.settings.lastBackup?"last backup over a week ago":"never backed up"} ›</button>`:""}
+    <div class="section"><div class="row"><h2 class="grow" style="margin:0">${d(S("recent"))}</h2><button class="btn sm ghost" data-go="receipts">All ›</button></div>
+      <div class="list" style="margin-top:10px">${u.map(h=>We(h,"invoice")).join("")||'<div class="empty">No bills yet today. Tap “New bill” to start.</div>'}</div></div>
+  </div>`,e.querySelectorAll("[data-go]").forEach(h=>h.onclick=()=>B(h.dataset.go)),r("#gstNo",e)?.addEventListener("click",async()=>{a.settings.gstChecked=!0,await A.kvSet("settings",a.settings),yt()}),r("[data-lowstock]",e).onclick=()=>{a.itemsFilter=":low",B("items")},r('[data-act="receive"]',e).onclick=()=>Tt(h=>{h&&wa(ee(h))}),r('[data-act="additem"]',e).onclick=()=>E()?L.receiveModal():Ze({}),r('[data-act="backup"]',e)?.addEventListener("click",$t),ze(e)}function cs(){const e=r("#page-more"),t=(i,s,o,n)=>ut(i)?`<button class="more-tile card" data-go="${i}"><span class="mi">${s}</span><span><b>${d(o)}</b><small>${d(n)}</small></span>›</button>`:"";e.innerHTML=`<div class="more">
+    ${E()?t("inventory","📥",S("nav.inventory"),"Full bars, leftover pieces, receive material"):""}
+    ${t("items","📦",S("nav.items"),E()?"Materials, rates, grades, import from Miracle":"Prices, MRP, stock, barcodes, CSV import")}
+    ${t("reports","📊",S("nav.reports"),"Sales, GST, day close, GSTR-1 files")}
+    ${t("settings","⚙️",S("nav.settings"),"Shop, GST, UPI ID, printer, backup")}
+    ${be()?"":`<button class="more-tile card" id="morePlan"><span class="mi">⭐</span><span><b>Your plan</b><small>${a.plan?je()?"Subscription active"+(a.plan.until?" · till "+d(p.gstDate(a.plan.until*1e3)):""):"Subscription paused or ended":"Not connected to a subscription"}</small></span>›</button>
+    <button class="more-tile card" id="moreBackup"><span class="mi">💾</span><span><b>Backup now</b><small>${d(a.settings.lastBackup?"Last: "+p.displayDateTime(a.settings.lastBackup):"Never backed up")}</small></span>›</button>`}
+    ${!q&&!pe&&!Je()&&!be()?`<button class="more-tile card" id="moreInstall"><span class="mi">💻</span><span><b>${ue?"Add to Home Screen":"Install on this computer"}</b><small>${ue?"Own icon, full screen · works without internet":"Own window and desktop icon · works without internet"}</small></span>›</button>`:""}
+    ${ia()?`<button class="more-tile card" id="moreUpdate"><span class="mi">⬇️</span><span><b>Check for updates</b><small>This is version ${d(Ce)}</small></span>›</button>`:`<p class="hint" style="text-align:center">Version ${d(Ce)}</p>`}
     <p class="hint" style="text-align:center;margin-top:8px">Independent app — not affiliated with, endorsed by or operated by the Government of India.</p>
-  </div>`;
-  p.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
-  if ($('#moreBackup')) $('#moreBackup').onclick = backupNow;
-  if ($('#morePlan')) $('#morePlan').onclick = () => planModal();
-  if ($('#moreUpdate')) $('#moreUpdate').onclick = checkForUpdate;
-  if ($('#moreInstall')) $('#moreInstall').onclick = installApp;
-}
-/* ---------- updates for an app installed from an APK file (the Google Play build has no UPDATE_URL: Play updates it) ---------- */
-const updateUrl = () => (NATIVE || DESKTOP ? UPDATE_URL : DEV_LOCAL && typeof window.__updateUrl === 'string' ? window.__updateUrl : '');
-async function fetchManifest() {
-  const url = updateUrl(), bust = '?t=' + Math.floor(Date.now() / 60000);
-  // the Windows program asks its own shell (desktop/main.js) to fetch the file: the page itself may not call other sites
-  if (DESKTOP) { const r = await window.desktopApp.updateInfo(); return { status: r.status, m: r.status === 200 ? readManifest(r.text, url, { ext: MAC ? 'dmg' : 'exe', downloads: UPDATE_DOWNLOADS }) : null }; }
-  if (NATIVE) { const r = await plugin('CapacitorHttp').request({ method: 'GET', url: url + bust, connectTimeout: 10000, readTimeout: 15000 }); return { status: r.status, m: readManifest(r.data, url) }; }
-  const r = await fetch(new URL(url).pathname + bust); return { status: r.status, m: r.ok ? readManifest(await r.text(), url) : null };
-}
-async function checkForUpdate() {
-  const b = $('#moreUpdate'); if (b) b.disabled = true;
-  let res = null; try { res = await fetchManifest(); } catch { res = null; }
-  if (b) b.disabled = false;
-  if (!res || !res.status) return toast('Could not check. Is the internet on?');
-  if (res.status === 404 || (res.m && !isNewer(res.m, APP_VERSION))) return toast(`You have the latest version (${APP_VERSION}).`);
-  if (!res.m) return toast('Could not read the update details. Please try again later.');
-  const m = modal(`Update available: version ${res.m.version}`, `<p>You have version ${esc(APP_VERSION)}.</p>${res.m.notes ? `<p><b>What is new</b><br>${esc(res.m.notes).replace(/\n/g, '<br>')}</p>` : ''}
+  </div>`,e.querySelectorAll("[data-go]").forEach(i=>i.onclick=()=>B(i.dataset.go)),r("#moreBackup")&&(r("#moreBackup").onclick=$t),r("#morePlan")&&(r("#morePlan").onclick=()=>Me()),r("#moreUpdate")&&(r("#moreUpdate").onclick=ps),r("#moreInstall")&&(r("#moreInstall").onclick=Sa)}const ia=()=>q||pe?qa:me&&typeof window.__updateUrl=="string"?window.__updateUrl:"";async function ds(){const e=ia(),t="?t="+Math.floor(Date.now()/6e4);if(pe){const s=await window.desktopApp.updateInfo();return{status:s.status,m:s.status===200?et(s.text,e,{ext:Ht?"dmg":"exe",downloads:Ga}):null}}if(q){const s=await F("CapacitorHttp").request({method:"GET",url:e+t,connectTimeout:1e4,readTimeout:15e3});return{status:s.status,m:et(s.data,e)}}const i=await fetch(new URL(e).pathname+t);return{status:i.status,m:i.ok?et(await i.text(),e):null}}async function ps(){const e=r("#moreUpdate");e&&(e.disabled=!0);let t=null;try{t=await ds()}catch{t=null}if(e&&(e.disabled=!1),!t||!t.status)return w("Could not check. Is the internet on?");if(t.status===404||t.m&&!ja(t.m,Ce))return w(`You have the latest version (${Ce}).`);if(!t.m)return w("Could not read the update details. Please try again later.");const i=R(`Update available: version ${t.m.version}`,`<p>You have version ${d(Ce)}.</p>${t.m.notes?`<p><b>What is new</b><br>${d(t.m.notes).replace(/\n/g,"<br>")}</p>`:""}
     <div class="alert ok">Your bills, items and customers stay on this device when you update. To be safe, tap <b>Backup now</b> first.</div>
-    <p class="hint">${MAC ? 'Click Download: your browser saves the new file. Open it when it finishes and drag Atmanirbhar onto the Applications folder, replacing the old one. Quit Atmanirbhar first.'
-      : DESKTOP ? 'Click Download: your browser saves the new installer. Open it when it finishes and it installs over this version. If Windows shows “Windows protected your PC”, click <b>More info</b>, then <b>Run anyway</b>.'
-      : 'Tap Download. When it finishes, open the downloaded file and tap <b>Update</b>. Android may ask you to allow installing from your browser the first time.'}</p>`,
-    `<button class="btn" id="upLater">Later</button><button class="btn pri" id="upGet">Download update</button>`);
-  $('#upLater', m).onclick = () => m.close();
-  $('#upGet', m).onclick = () => { openExternal(res.m.apkUrl); m.close(); };
-}
-async function backupNow() {
-  const data = await db.exportAll();
-  await download(`india-pos-backup-${C.istDate()}.json`, JSON.stringify(data), 'application/json');
-  S.settings.lastBackup = Date.now(); await db.kvSet('settings', S.settings);
-  if (S.page === 'home' || S.page === 'more') go(S.page);
-}
-
-/* ================= billing ================= */
-const billCtx = () => ({ regime: S.settings.regime, shopState: S.settings.stateCode, placeOfSupply: S.cart.placeOfSupply || S.settings.stateCode, billDiscountPaise: S.cart.billDiscountPaise });
-// Automatic offers are worked out fresh for every bill (never stored in the cart), so changing an offer updates open bills too.
-const pricedLines = lines => C.applyPromotions(lines, S.products);
-const currentBill = () => C.computeBill(pricedLines(S.cart.lines), billCtx());
-const departments = () => {
-  const list = C.departmentList(S.departments, S.products); if (!isMetal()) return list;
-  // metal shop: material names first, in the shop's own order (M.S., E.N.8 …)
-  const at = n => { const i = S.grades.findIndex(g => g.name.toLowerCase() === n.toLowerCase()); return i < 0 ? 1e6 : i; };
-  return list.map((d, i) => [d, i]).sort((a, b) => at(a[0].name) - at(b[0].name) || a[1] - b[1]).map(k => k[0]);
-};
-const sameDept = (a, b) => String(a || 'General').toLowerCase() === String(b || 'General').toLowerCase();
-const saveCart = () => db.kvSet('cart', S.cart);
-
-function renderBill() {
-  const p = $('#page-bill');
-  if (locked()) return renderLock(p);
-  S.billMode ??= 'items';
-  if (isMetal() && S.billMode === 'depts') S.billMode = 'items';
-  const depts = departments().filter(d => !d.implicit || S.products.some(x => x.active !== false && sameDept(x.category, d.name)));
-  const cats = ['All', ...depts.map(d => d.name)];
-  if (!cats.some(c => sameDept(c, S.cat))) S.cat = 'All';
-  const tab = (mode, icon, label) => `<button data-mode="${mode}" role="tab" aria-selected="${S.billMode === mode}" class="${S.billMode === mode ? 'on' : ''}">${icon} ${esc(label)}</button>`;
-  p.innerHTML = `<div class="billing">
+    <p class="hint">${Ht?"Click Download: your browser saves the new file. Open it when it finishes and drag Atmanirbhar onto the Applications folder, replacing the old one. Quit Atmanirbhar first.":pe?"Click Download: your browser saves the new installer. Open it when it finishes and it installs over this version. If Windows shows “Windows protected your PC”, click <b>More info</b>, then <b>Run anyway</b>.":"Tap Download. When it finishes, open the downloaded file and tap <b>Update</b>. Android may ask you to allow installing from your browser the first time."}</p>`,'<button class="btn" id="upLater">Later</button><button class="btn pri" id="upGet">Download update</button>');r("#upLater",i).onclick=()=>i.close(),r("#upGet",i).onclick=()=>{Ie(t.m.apkUrl),i.close()}}async function $t(){const e=await A.exportAll();await Le(`india-pos-backup-${p.istDate()}.json`,JSON.stringify(e),"application/json"),a.settings.lastBackup=Date.now(),await A.kvSet("settings",a.settings),(a.page==="home"||a.page==="more")&&B(a.page)}const oa=()=>({regime:a.settings.regime,shopState:a.settings.stateCode,placeOfSupply:a.cart.placeOfSupply||a.settings.stateCode,billDiscountPaise:a.cart.billDiscountPaise}),ra=e=>p.applyPromotions(e,a.products),la=()=>p.computeBill(ra(a.cart.lines),oa()),ke=()=>{const e=p.departmentList(a.departments,a.products);if(!E())return e;const t=i=>{const s=a.grades.findIndex(o=>o.name.toLowerCase()===i.toLowerCase());return s<0?1e6:s};return e.map((i,s)=>[i,s]).sort((i,s)=>t(i[0].name)-t(s[0].name)||i[1]-s[1]).map(i=>i[0])},le=(e,t)=>String(e||"General").toLowerCase()===String(t||"General").toLowerCase(),W=()=>A.kvSet("cart",a.cart);function Ee(){const e=r("#page-bill");if(fe())return es(e);a.billMode??(a.billMode="items"),E()&&a.billMode==="depts"&&(a.billMode="items");const i=["All",...ke().filter(n=>!n.implicit||a.products.some(l=>l.active!==!1&&le(l.category,n.name))).map(n=>n.name)];i.some(n=>le(n,a.cat))||(a.cat="All");const s=(n,l,c)=>`<button data-mode="${n}" role="tab" aria-selected="${a.billMode===n}" class="${a.billMode===n?"on":""}">${l} ${d(c)}</button>`;if(e.innerHTML=`<div class="billing">
     <aside class="cart" id="cart"></aside>
     <div class="catalog">
-      <div class="seg billseg entry-tabs" role="tablist">${tab('items', '📦', t('nav.items'))}${tab('keypad', isMetal() ? '📐' : '🔢', isMetal() ? 'Any size' : t('keypad'))}${isMetal() ? '<button type="button" id="calcBtn" class="calc-open">🧮 Calculator</button>' : tab('depts', '🗂', 'Departments')}</div>
-      <div id="itemsMode"${S.billMode === 'items' ? '' : ' hidden'} class="itemsmode">
-        <div class="searchbar"><input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="🔍 ${esc(t('search'))}" value="${esc(S.q)}">
-          ${'BarcodeDetector' in window ? '<button class="btn" id="camScan" aria-label="Scan with camera">📷</button>' : ''}
-          <button class="btn" id="customItem" aria-label="${esc(t('custom'))}">＋<span class="hide-sm"> ${esc(t('custom'))}</span></button></div>
-        <div class="cats">${cats.map(c => `<button data-cat="${esc(c)}" class="${sameDept(c, S.cat) ? 'on' : ''}">${c === 'All' ? '⭐ ' : (catIcon(c) ? catIcon(c) + ' ' : '')}${esc(c)}</button>`).join('')}</div>
+      <div class="seg billseg entry-tabs" role="tablist">${s("items","📦",S("nav.items"))}${s("keypad",E()?"📐":"🔢",E()?"Any size":S("keypad"))}${E()?'<button type="button" id="calcBtn" class="calc-open">🧮 Calculator</button>':s("depts","🗂","Departments")}</div>
+      <div id="itemsMode"${a.billMode==="items"?"":" hidden"} class="itemsmode">
+        <div class="searchbar"><input id="search" type="search" enterkeyhint="search" autocomplete="off" placeholder="🔍 ${d(S("search"))}" value="${d(a.q)}">
+          ${"BarcodeDetector"in window?'<button class="btn" id="camScan" aria-label="Scan with camera">📷</button>':""}
+          <button class="btn" id="customItem" aria-label="${d(S("custom"))}">＋<span class="hide-sm"> ${d(S("custom"))}</span></button></div>
+        <div class="cats">${i.map(n=>`<button data-cat="${d(n)}" class="${le(n,a.cat)?"on":""}">${n==="All"?"⭐ ":gt(n)?gt(n)+" ":""}${d(n)}</button>`).join("")}</div>
         <div class="products" id="productGrid"></div>
       </div>
-      <div id="keypadMode"${S.billMode === 'keypad' ? '' : ' hidden'} class="keypadmode"></div>
-      <div id="deptMode"${S.billMode === 'depts' ? '' : ' hidden'} class="deptmode"></div>
-      ${isMetal() ? '<div id="billCalc"></div>' : ''}
+      <div id="keypadMode"${a.billMode==="keypad"?"":" hidden"} class="keypadmode"></div>
+      <div id="deptMode"${a.billMode==="depts"?"":" hidden"} class="deptmode"></div>
+      ${E()?'<div id="billCalc"></div>':""}
     </div>
   </div>
-  <button class="cartbar" id="cartBar" hidden></button>`;
-  if ($('#billCalc')) {
-    // PC and wide tablet: the calculator stays at the bottom of the Bill page. Phone and upright tablet: it opens full size from the 🧮 button, so it never covers the item list or sits under the cart bar.
-    const phone = innerWidth < 900, bc = $('#billCalc');   // under 900px the Bill page has the cart bar along the bottom
-    p.querySelector('.catalog').classList.toggle('has-calc', !phone); bc.hidden = phone; $('#calcBtn').hidden = !phone;
-    mountCalc(bc, { key: 'bill', scope: document, startShut: innerHeight < 640 });
-    $('#calcBtn').onclick = () => { const m = modal('Calculator', '<div id="popCalc"></div><p class="hint">Tap a number box on the bill first, then open this and press “Put in”.</p>'); mountCalc($('#popCalc', m), { key: 'bill', scope: document, big: true }); };
-  }
-  const search = $('#search');
-  search.addEventListener('input', () => { S.q = search.value; renderGrid(); });
-  search.addEventListener('keydown', e => {
-    if (e.key !== 'Enter') return;
-    const v = search.value.trim(); if (!v) return;
-    if (isMetal() && Metal.BAR_CODE_RE.test(v)) { if (Metal.cutByBarCode(v)) { search.value = ''; S.q = ''; renderGrid(); } return; }
-    const hit = S.products.find(x => x.barcode && x.barcode === v) || (isMetal() && Metal.materialForBarcode(v)) || (filtered().length === 1 ? filtered()[0] : null);
-    if (hit) { addProduct(hit); search.value = ''; S.q = ''; renderGrid(); } else toast('No item with that barcode');
-  });
-  p.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => { S.billMode = b.dataset.mode; renderBill(); });
-  p.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { S.cat = b.dataset.cat; renderBill(); });
-  $('#customItem').onclick = customItemModal;
-  $('#camScan')?.addEventListener('click', cameraScan);
-  $('#cartBar').onclick = () => $('#cart').classList.add('open');
-  if (S.billMode === 'keypad') renderKeypad(); else if (S.billMode === 'depts') renderDeptKeys(); else renderGrid();
-  renderCart();
-}
-/* Department keys: sell by amount under a department (its GST rate and HSN), like a register's open-price key. */
-function renderDeptKeys() {
-  const el = $('#deptMode'); if (!el) return;
-  const reg = S.settings.regime === 'regular', list = departments();
-  el.innerHTML = `<p class="hint">Tap a department to ring up an amount${reg ? ' at its GST rate' : ''}. Set departments in ${esc(t('nav.items'))} → Departments.</p>
-    <div class="dept-keys">${list.map(d => `<button class="dept-key" data-dk="${esc(d.id)}">${avatar(d.name, d.name)}<span><b>${esc(d.name)}</b><small>${reg ? `GST ${d.gstRate}%${d.hsn ? ' · HSN ' + esc(d.hsn) : ''}` : 'Open price'}</small></span></button>`).join('')}
-      <button class="dept-key add" id="dkNew"><span class="avatar" style="background:#e8f4e9">＋</span><span><b>New department</b><small>Name, GST rate, HSN</small></span></button></div>`;
-  el.querySelectorAll('[data-dk]').forEach(b => b.onclick = () => deptSaleModal(list.find(d => d.id === b.dataset.dk)));
-  $('#dkNew').onclick = () => departmentModal({}, () => renderDeptKeys());
-}
-function deptSaleModal(d) {
-  const reg = S.settings.regime === 'regular';
-  const m = modal(d.name, `<div class="grid2"><label>Amount (₹${reg ? ', incl. GST' : ''})<input id="dsAmt" type="number" inputmode="decimal" step="0.01" min="0" autofocus></label>
+  <button class="cartbar" id="cartBar" hidden></button>`,r("#billCalc")){const n=innerWidth<900,l=r("#billCalc");e.querySelector(".catalog").classList.toggle("has-calc",!n),l.hidden=n,r("#calcBtn").hidden=!n,Xe(l,{key:"bill",scope:document,startShut:innerHeight<640}),r("#calcBtn").onclick=()=>{const c=R("Calculator",'<div id="popCalc"></div><p class="hint">Tap a number box on the bill first, then open this and press “Put in”.</p>');Xe(r("#popCalc",c),{key:"bill",scope:document,big:!0})}}const o=r("#search");o.addEventListener("input",()=>{a.q=o.value,Se()}),o.addEventListener("keydown",n=>{if(n.key!=="Enter")return;const l=o.value.trim();if(!l)return;if(E()&&L.BAR_CODE_RE.test(l)){L.cutByBarCode(l)&&(o.value="",a.q="",Se());return}const c=a.products.find(u=>u.barcode&&u.barcode===l)||E()&&L.materialForBarcode(l)||(wt().length===1?wt()[0]:null);c?(ge(c),o.value="",a.q="",Se()):w("No item with that barcode")}),e.querySelectorAll("[data-mode]").forEach(n=>n.onclick=()=>{a.billMode=n.dataset.mode,Ee()}),e.querySelectorAll("[data-cat]").forEach(n=>n.onclick=()=>{a.cat=n.dataset.cat,Ee()}),r("#customItem").onclick=vs,r("#camScan")?.addEventListener("click",ws),r("#cartBar").onclick=()=>r("#cart").classList.add("open"),a.billMode==="keypad"?kt():a.billMode==="depts"?ca():Se(),Q()}function ca(){const e=r("#deptMode");if(!e)return;const t=a.settings.regime==="regular",i=ke();e.innerHTML=`<p class="hint">Tap a department to ring up an amount${t?" at its GST rate":""}. Set departments in ${d(S("nav.items"))} → Departments.</p>
+    <div class="dept-keys">${i.map(s=>`<button class="dept-key" data-dk="${d(s.id)}">${_e(s.name,s.name)}<span><b>${d(s.name)}</b><small>${t?`GST ${s.gstRate}%${s.hsn?" · HSN "+d(s.hsn):""}`:"Open price"}</small></span></button>`).join("")}
+      <button class="dept-key add" id="dkNew"><span class="avatar" style="background:#e8f4e9">＋</span><span><b>New department</b><small>Name, GST rate, HSN</small></span></button></div>`,e.querySelectorAll("[data-dk]").forEach(s=>s.onclick=()=>us(i.find(o=>o.id===s.dataset.dk))),r("#dkNew").onclick=()=>Mt({},()=>ca())}function us(e){const t=a.settings.regime==="regular",i=R(e.name,`<div class="grid2"><label>Amount (₹${t?", incl. GST":""})<input id="dsAmt" type="number" inputmode="decimal" step="0.01" min="0" autofocus></label>
     <label>Quantity<input id="dsQty" type="number" inputmode="numeric" value="1" min="1"></label></div>
-    <label>Description (optional)<input id="dsName" maxlength="60" placeholder="${esc(d.name)}"></label>
-    ${reg ? `<p class="hint">GST ${d.gstRate}%${d.hsn ? ` · HSN ${esc(d.hsn)}` : ' · no HSN set for this department'}.</p>` : ''}`,
-    `<button class="btn pri big" id="dsAdd">Add to bill</button>`);
-  const add = () => {
-    const price = C.parsePaise($('#dsAmt', m).value), qty = C.parseQty($('#dsQty', m).value, 'PCS');
-    if (!price || !qty) return toast('Enter amount and quantity');
-    S.cart.lines.push({ uid: uid(), productId: null, departmentId: d.implicit ? null : d.id, name: $('#dsName', m).value.trim() || d.name, hsn: reg ? (d.hsn || '') : '', unit: 'NOS', qty,
-      pricePaise: price, mrpPaise: null, gstRate: reg ? Number(d.gstRate) : 0, cessRate: 0, priceIncludesTax: true, discountPaise: 0 });
-    if (navigator.vibrate) navigator.vibrate(15);
-    m.close(); saveCart(); renderCart();
-  };
-  $('#dsAdd', m).onclick = add; $('#dsAmt', m).onkeydown = e => e.key === 'Enter' && add();
-}
-// Best sellers first: how often each item was billed in the last 30 days.
-function popularity() {
-  const since = Date.now() - 30 * 864e5, n = {};
-  for (const s of S.sales) { if (s.at < since) break; for (const l of s.bill.lines) if (l.productId) n[l.productId] = (n[l.productId] || 0) + 1; }
-  return n;
-}
-function filtered() {
-  const q = S.q.trim().toLowerCase(), pop = popularity();
-  return S.products.filter(x => x.active !== false && (S.cat === 'All' || sameDept(x.category, S.cat)) &&
-    (!q || x.name.toLowerCase().includes(q) || (x.localName || '').toLowerCase().includes(q) || (x.barcode || '').includes(q)))
-    .sort((a, b) => (pop[b.id] || 0) - (pop[a.id] || 0) || a.name.localeCompare(b.name));
-}
-function renderGrid() {
-  const g = $('#productGrid'); if (!g) return;
-  const list = filtered();
-  const inCart = {}; for (const l of S.cart.lines) if (l.productId) inCart[l.productId] = (inCart[l.productId] || 0) + (Number(l.metal ? l.metal.pieces : C.LOOSE_UNITS.has(l.unit) ? 1 : l.qty) || 0);
-  g.innerHTML = list.length ? list.map(x => `<button class="pcard${inCart[x.id] ? ' incart' : ''}${S.bump === x.id ? ' bump' : ''}" data-pid="${x.id}">
-      ${inCart[x.id] ? `<span class="qbadge">${esc(inCart[x.id])}</span>` : (x.metal ? Metal.summary(x).pieces === 0 || x.stock <= (x.lowStock || 0) : x.stock <= (x.lowStock || 0)) ? `<span class="tag low">${x.metal && Metal.summary(x).pieces === 0 ? 'Out' : 'Low'}</span>` : ''}
-      ${avatar(x.name, x.category)}
-      <span class="pn">${esc(x.name)}</span>${x.metal ? `<span class="pl">${(s => s.pieces ? `${s.pieces} pc · ${esc(Metal.fmtMm(s.mm))}` : 'none in stock')(Metal.summary(x))}</span>` : x.localName ? `<span class="pl">${esc(x.localName)}</span>` : ''}
-      <span class="pp num">${money(x.pricePaise)}${C.LOOSE_UNITS.has(x.unit) ? `<small>/${unitShort(x.unit)}</small>` : ''}</span>${C.promoStatus(x.promo, C.istDate(), x) === 'active' ? `<span class="offer">🏷 ${esc(C.promoLabel(x.promo))}</span>` : ''}</button>`).join('')
-    : `<div class="empty" style="grid-column:1/-1">No items yet. Use <b>🔢 ${esc(t('keypad'))}</b> to bill by amount, or add items in <b>${esc(t('nav.items'))}</b>.</div>`;
-  g.querySelectorAll('[data-pid]').forEach(b => b.onclick = () => addProduct(S.products.find(x => x.id === b.dataset.pid)));
-  S.bump = null;
-}
-/* Calculator-style billing: type an amount, tap Add — for shops that don't keep an item list. */
-function renderKeypad() {
-  const k = $('#keypadMode'); if (!k) return;
-  if (isMetal()) return Metal.renderKeypad(k);
-  const reg = S.settings.regime === 'regular';
-  S.kp ??= { amt: '', qty: 1, rate: S.settings.keypadRate ?? 5 };
-  const amt = C.parsePaise(S.kp.amt || '0') || 0;
-  k.innerHTML = `<div class="kp-display"><small>${S.kp.qty > 1 ? `${S.kp.qty} × ` : ''}${reg ? `GST ${S.kp.rate}% incl.` : ''}</small><b class="num">${money(amt * S.kp.qty)}</b></div>
-    ${reg ? `<div class="kp-rates">${C.GST_RATES.filter(r => [0, 5, 18, 40].includes(r)).map(r => `<button data-rate="${r}" class="${S.kp.rate === r ? 'on' : ''}">${r}%</button>`).join('')}</div>` : ''}
-    <div class="kp-keys">${['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map(d => `<button data-k="${d}">${d}</button>`).join('')}</div>
-    <div class="kp-actions"><button class="btn" data-k="qty">× Qty${S.kp.qty > 1 ? ' ' + S.kp.qty : ''}</button><button class="btn" data-k="C">Clear</button>
-      <button class="btn pri big" data-k="add"${amt ? '' : ' disabled'}>＋ Add ${amt ? money(amt * S.kp.qty) : ''}</button></div>
-    <p class="hint" style="text-align:center">Prices include GST. Tip: add HSN codes by saving common items in ${esc(t('nav.items'))}.</p>`;
-  k.querySelectorAll('[data-rate]').forEach(b => b.onclick = async () => { S.kp.rate = Number(b.dataset.rate); S.settings.keypadRate = S.kp.rate; db.kvSet('settings', S.settings); renderKeypad(); });
-  k.querySelectorAll('[data-k]').forEach(b => b.onclick = () => keypadPress(b.dataset.k));
-}
-function keypadPress(key) {
-  const kp = S.kp;
-  if (/^\d$/.test(key)) { if (/\.\d\d$/.test(kp.amt) || kp.amt.replace('.', '').length >= 8) return; kp.amt = (kp.amt === '0' ? '' : kp.amt) + key; }
-  else if (key === '.') { if (!kp.amt.includes('.')) kp.amt = (kp.amt || '0') + '.'; }
-  else if (key === '⌫') kp.amt = kp.amt.slice(0, -1);
-  else if (key === 'C') { kp.amt = ''; kp.qty = 1; }
-  else if (key === 'qty') kp.qty = kp.qty >= 20 ? 1 : kp.qty + 1;
-  else if (key === 'add') {
-    const price = C.parsePaise(kp.amt || '0'); if (!price) return;
-    const reg = S.settings.regime === 'regular';
-    S.cart.lines.push({ uid: uid(), productId: null, name: reg ? `Item (GST ${kp.rate}%)` : 'Item', hsn: '', unit: 'NOS', qty: kp.qty, pricePaise: price, mrpPaise: null,
-      gstRate: reg ? kp.rate : 0, cessRate: 0, priceIncludesTax: true, discountPaise: 0 });
-    kp.amt = ''; kp.qty = 1; if (navigator.vibrate) navigator.vibrate(15);
-    saveCart(); renderCart();
-  }
-  renderKeypad();
-}
-function lineFromProduct(pr, qty) {
-  return { uid: uid(), productId: pr.id, name: pr.name, hsn: pr.hsn, unit: pr.unit, qty, pricePaise: pr.pricePaise, mrpPaise: pr.mrpPaise,
-    gstRate: pr.gstRate, cessRate: pr.cessRate || 0, priceIncludesTax: pr.priceIncludesTax !== false, discountPaise: 0 };
-}
-/* ---------- each customer's last price for each material (metal shops) ----------
-   Read from the shop's own bills, so it needs no extra storage, follows the shop to every synced device and survives a backup and restore.
-   A cancelled bill does not count. If the customer never bought that material, there is no entry and the cashier sets the price. */
-let priceBook = null;
-function customerPrices() {
-  if (priceBook && priceBook.sales === S.sales && priceBook.n === S.sales.length) return priceBook.map;
-  const map = new Map();
-  for (const s of S.sales) {
-    if (s.status === 'cancelled' || !s.customer?.id) continue;
-    for (const l of s.bill?.lines || []) {
-      if (!l.productId || l.charge || l.labour || !Number.isSafeInteger(l.pricePaise) || l.pricePaise <= 0) continue;
-      const k = s.customer.id + '|' + l.productId, old = map.get(k);
-      if (!old || s.at > old.at) map.set(k, { pricePaise: l.pricePaise, priceIncludesTax: l.priceIncludesTax !== false, at: s.at, number: s.number });
-    }
-  }
-  priceBook = { sales: S.sales, n: S.sales.length, map };
-  return map;
-}
-/** What this customer paid last time for this item (same with/without-GST basis as the item has today), or null. */
-function lastPrice(productId, customerId = S.cart.customerId) {
-  if (!isMetal() || !customerId || !productId) return null;
-  const lp = customerPrices().get(customerId + '|' + productId), pr = S.products.find(p => p.id === productId);
-  return lp && pr && (pr.priceIncludesTax !== false) === lp.priceIncludesTax ? { ...lp, customer: customerById(customerId)?.name || '' } : null;
-}
-/** The bill's customer changed: offer that customer's last prices for the materials already on the bill. */
-async function setBillCustomer(id) {
-  S.cart.customerId = id; await saveCart();
-  if (!id || !isMetal()) return;
-  const changes = S.cart.lines.filter(l => l.productId && !l.charge && !l.labour).map(l => ({ l, lp: lastPrice(l.productId, id) })).filter(c => c.lp && c.lp.pricePaise !== c.l.pricePaise);
-  if (!changes.length) return;
-  const name = customerById(id)?.name || 'This customer';
-  const use = await new Promise(res => {
-    const m = modal(`${name}: last prices`, `<p>${esc(name)} bought ${changes.length === 1 ? 'this material' : 'these materials'} before. Use the price charged last time?</p>
+    <label>Description (optional)<input id="dsName" maxlength="60" placeholder="${d(e.name)}"></label>
+    ${t?`<p class="hint">GST ${e.gstRate}%${e.hsn?` · HSN ${d(e.hsn)}`:" · no HSN set for this department"}.</p>`:""}`,'<button class="btn pri big" id="dsAdd">Add to bill</button>'),s=()=>{const o=p.parsePaise(r("#dsAmt",i).value),n=p.parseQty(r("#dsQty",i).value,"PCS");if(!o||!n)return w("Enter amount and quantity");a.cart.lines.push({uid:U(),productId:null,departmentId:e.implicit?null:e.id,name:r("#dsName",i).value.trim()||e.name,hsn:t&&e.hsn||"",unit:"NOS",qty:n,pricePaise:o,mrpPaise:null,gstRate:t?Number(e.gstRate):0,cessRate:0,priceIncludesTax:!0,discountPaise:0}),navigator.vibrate&&navigator.vibrate(15),i.close(),W(),Q()};r("#dsAdd",i).onclick=s,r("#dsAmt",i).onkeydown=o=>o.key==="Enter"&&s()}function ms(){const e=Date.now()-2592e6,t={};for(const i of a.sales){if(i.at<e)break;for(const s of i.bill.lines)s.productId&&(t[s.productId]=(t[s.productId]||0)+1)}return t}function wt(){const e=a.q.trim().toLowerCase(),t=ms();return a.products.filter(i=>i.active!==!1&&(a.cat==="All"||le(i.category,a.cat))&&(!e||i.name.toLowerCase().includes(e)||(i.localName||"").toLowerCase().includes(e)||(i.barcode||"").includes(e))).sort((i,s)=>(t[s.id]||0)-(t[i.id]||0)||i.name.localeCompare(s.name))}function Se(){const e=r("#productGrid");if(!e)return;const t=wt(),i={};for(const s of a.cart.lines)s.productId&&(i[s.productId]=(i[s.productId]||0)+(Number(s.metal?s.metal.pieces:p.LOOSE_UNITS.has(s.unit)?1:s.qty)||0));e.innerHTML=t.length?t.map(s=>`<button class="pcard${i[s.id]?" incart":""}${a.bump===s.id?" bump":""}" data-pid="${s.id}">
+      ${i[s.id]?`<span class="qbadge">${d(i[s.id])}</span>`:s.metal&&L.summary(s).pieces===0||s.stock<=(s.lowStock||0)?`<span class="tag low">${s.metal&&L.summary(s).pieces===0?"Out":"Low"}</span>`:""}
+      ${_e(s.name,s.category)}
+      <span class="pn">${d(s.name)}</span>${s.metal?`<span class="pl">${(o=>o.pieces?`${o.pieces} pc · ${d(L.fmtMm(o.mm))}`:"none in stock")(L.summary(s))}</span>`:s.localName?`<span class="pl">${d(s.localName)}</span>`:""}
+      <span class="pp num">${v(s.pricePaise)}${p.LOOSE_UNITS.has(s.unit)?`<small>/${te(s.unit)}</small>`:""}</span>${p.promoStatus(s.promo,p.istDate(),s)==="active"?`<span class="offer">🏷 ${d(p.promoLabel(s.promo))}</span>`:""}</button>`).join(""):`<div class="empty" style="grid-column:1/-1">No items yet. Use <b>🔢 ${d(S("keypad"))}</b> to bill by amount, or add items in <b>${d(S("nav.items"))}</b>.</div>`,e.querySelectorAll("[data-pid]").forEach(s=>s.onclick=()=>ge(a.products.find(o=>o.id===s.dataset.pid))),a.bump=null}function kt(){const e=r("#keypadMode");if(!e)return;if(E())return L.renderKeypad(e);const t=a.settings.regime==="regular";a.kp??(a.kp={amt:"",qty:1,rate:a.settings.keypadRate??5});const i=p.parsePaise(a.kp.amt||"0")||0;e.innerHTML=`<div class="kp-display"><small>${a.kp.qty>1?`${a.kp.qty} × `:""}${t?`GST ${a.kp.rate}% incl.`:""}</small><b class="num">${v(i*a.kp.qty)}</b></div>
+    ${t?`<div class="kp-rates">${p.GST_RATES.filter(s=>[0,5,18,40].includes(s)).map(s=>`<button data-rate="${s}" class="${a.kp.rate===s?"on":""}">${s}%</button>`).join("")}</div>`:""}
+    <div class="kp-keys">${["1","2","3","4","5","6","7","8","9",".","0","⌫"].map(s=>`<button data-k="${s}">${s}</button>`).join("")}</div>
+    <div class="kp-actions"><button class="btn" data-k="qty">× Qty${a.kp.qty>1?" "+a.kp.qty:""}</button><button class="btn" data-k="C">Clear</button>
+      <button class="btn pri big" data-k="add"${i?"":" disabled"}>＋ Add ${i?v(i*a.kp.qty):""}</button></div>
+    <p class="hint" style="text-align:center">Prices include GST. Tip: add HSN codes by saving common items in ${d(S("nav.items"))}.</p>`,e.querySelectorAll("[data-rate]").forEach(s=>s.onclick=async()=>{a.kp.rate=Number(s.dataset.rate),a.settings.keypadRate=a.kp.rate,A.kvSet("settings",a.settings),kt()}),e.querySelectorAll("[data-k]").forEach(s=>s.onclick=()=>da(s.dataset.k))}function da(e){const t=a.kp;if(/^\d$/.test(e)){if(/\.\d\d$/.test(t.amt)||t.amt.replace(".","").length>=8)return;t.amt=(t.amt==="0"?"":t.amt)+e}else if(e===".")t.amt.includes(".")||(t.amt=(t.amt||"0")+".");else if(e==="⌫")t.amt=t.amt.slice(0,-1);else if(e==="C")t.amt="",t.qty=1;else if(e==="qty")t.qty=t.qty>=20?1:t.qty+1;else if(e==="add"){const i=p.parsePaise(t.amt||"0");if(!i)return;const s=a.settings.regime==="regular";a.cart.lines.push({uid:U(),productId:null,name:s?`Item (GST ${t.rate}%)`:"Item",hsn:"",unit:"NOS",qty:t.qty,pricePaise:i,mrpPaise:null,gstRate:s?t.rate:0,cessRate:0,priceIncludesTax:!0,discountPaise:0}),t.amt="",t.qty=1,navigator.vibrate&&navigator.vibrate(15),W(),Q()}kt()}function hs(e,t){return{uid:U(),productId:e.id,name:e.name,hsn:e.hsn,unit:e.unit,qty:t,pricePaise:e.pricePaise,mrpPaise:e.mrpPaise,gstRate:e.gstRate,cessRate:e.cessRate||0,priceIncludesTax:e.priceIncludesTax!==!1,discountPaise:0}}let De=null;function bs(){if(De&&De.sales===a.sales&&De.n===a.sales.length)return De.map;const e=new Map;for(const t of a.sales)if(!(t.status==="cancelled"||!t.customer?.id))for(const i of t.bill?.lines||[]){if(!i.productId||i.charge||i.labour||!Number.isSafeInteger(i.pricePaise)||i.pricePaise<=0)continue;const s=t.customer.id+"|"+i.productId,o=e.get(s);(!o||t.at>o.at)&&e.set(s,{pricePaise:i.pricePaise,priceIncludesTax:i.priceIncludesTax!==!1,at:t.at,number:t.number})}return De={sales:a.sales,n:a.sales.length,map:e},e}function St(e,t=a.cart.customerId){if(!E()||!t||!e)return null;const i=bs().get(t+"|"+e),s=a.products.find(o=>o.id===e);return i&&s&&s.priceIncludesTax!==!1===i.priceIncludesTax?{...i,customer:ee(t)?.name||""}:null}async function pa(e){if(a.cart.customerId=e,await W(),!e||!E())return;const t=a.cart.lines.filter(o=>o.productId&&!o.charge&&!o.labour).map(o=>({l:o,lp:St(o.productId,e)})).filter(o=>o.lp&&o.lp.pricePaise!==o.l.pricePaise);if(!t.length)return;const i=ee(e)?.name||"This customer";if(await new Promise(o=>{const n=R(`${i}: last prices`,`<p>${d(i)} bought ${t.length===1?"this material":"these materials"} before. Use the price charged last time?</p>
       <table><tr><th>Material</th><th class="r">On this bill</th><th class="r">Last time</th></tr>
-      ${changes.map(c => `<tr><td>${esc(String(c.l.name).split(' — ')[0])}</td><td class="r">${money(c.l.pricePaise)}</td><td class="r"><b>${money(c.lp.pricePaise)}</b><br><small>${esc(C.gstDate(c.lp.at))}</small></td></tr>`).join('')}</table>`,
-      '<button class="btn" id="lpKeep">Keep these prices</button><button class="btn pri big" id="lpUse">Use last prices</button>', { onClose: () => res(false) });
-    $('#lpUse', m).onclick = () => { res(true); m.close(); }; $('#lpKeep', m).onclick = () => { res(false); m.close(); };
-  });
-  if (!use) return;
-  for (const c of changes) c.l.pricePaise = c.lp.pricePaise;
-  await saveCart(); toast(`${plural(changes.length, 'price')} set to ${name}'s last price`);
-}
-function addProduct(pr, qty) {
-  if (!pr) return;
-  if (pr.metal) return Metal.cutModal(pr);
-  if (C.LOOSE_UNITS.has(pr.unit) && qty == null) return weightModal(pr);
-  const existing = !C.LOOSE_UNITS.has(pr.unit) && S.cart.lines.find(l => l.productId === pr.id && !l.discountPaise && l.pricePaise === pr.pricePaise);
-  if (existing) { existing.qty += qty || 1; S.newLine = existing.uid; } else { const l = lineFromProduct(pr, qty || 1), lp = lastPrice(pr.id); if (lp) l.pricePaise = lp.pricePaise; S.cart.lines.push(l); S.newLine = l.uid; }
-  if (navigator.vibrate) navigator.vibrate(15);
-  S.bump = pr.id;
-  saveCart(); renderCart();
-}
-function weightModal(pr) {
-  const u = unitShort(pr.unit);
-  const quick = { KGS: [0.1, 0.25, 0.5, 1, 2, 5], LTR: [0.25, 0.5, 1, 2, 5], GMS: [50, 100, 250, 500], MLT: [100, 250, 500], MTR: [0.5, 1, 2, 5] }[pr.unit] || [1];
-  const m = modal(pr.name, `<p class="hint">${money(pr.pricePaise)} per ${u}</p>
-    <div class="notes">${quick.map(q => `<button data-q="${q}">${q < 1 && pr.unit === 'KGS' ? q * 1000 + ' g' : q < 1 && pr.unit === 'LTR' ? q * 1000 + ' ml' : q + ' ' + u}</button>`).join('')}</div>
-    <div class="grid2"><label>Quantity (${u})<input id="wq" type="number" inputmode="decimal" step="0.001" min="0" autofocus></label>
+      ${t.map(l=>`<tr><td>${d(String(l.l.name).split(" — ")[0])}</td><td class="r">${v(l.l.pricePaise)}</td><td class="r"><b>${v(l.lp.pricePaise)}</b><br><small>${d(p.gstDate(l.lp.at))}</small></td></tr>`).join("")}</table>`,'<button class="btn" id="lpKeep">Keep these prices</button><button class="btn pri big" id="lpUse">Use last prices</button>',{onClose:()=>o(!1)});r("#lpUse",n).onclick=()=>{o(!0),n.close()},r("#lpKeep",n).onclick=()=>{o(!1),n.close()}})){for(const o of t)o.l.pricePaise=o.lp.pricePaise;await W(),w(`${Ae(t.length,"price")} set to ${i}'s last price`)}}function ge(e,t){if(!e)return;if(e.metal)return L.cutModal(e);if(p.LOOSE_UNITS.has(e.unit)&&t==null)return fs(e);const i=!p.LOOSE_UNITS.has(e.unit)&&a.cart.lines.find(s=>s.productId===e.id&&!s.discountPaise&&s.pricePaise===e.pricePaise);if(i)i.qty+=t||1,a.newLine=i.uid;else{const s=hs(e,t||1),o=St(e.id);o&&(s.pricePaise=o.pricePaise),a.cart.lines.push(s),a.newLine=s.uid}navigator.vibrate&&navigator.vibrate(15),a.bump=e.id,W(),Q()}function fs(e){const t=te(e.unit),i={KGS:[.1,.25,.5,1,2,5],LTR:[.25,.5,1,2,5],GMS:[50,100,250,500],MLT:[100,250,500],MTR:[.5,1,2,5]}[e.unit]||[1],s=R(e.name,`<p class="hint">${v(e.pricePaise)} per ${t}</p>
+    <div class="notes">${i.map(b=>`<button data-q="${b}">${b<1&&e.unit==="KGS"?b*1e3+" g":b<1&&e.unit==="LTR"?b*1e3+" ml":b+" "+t}</button>`).join("")}</div>
+    <div class="grid2"><label>Quantity (${t})<input id="wq" type="number" inputmode="decimal" step="0.001" min="0" autofocus></label>
     <label>…or amount (₹)<input id="wa" type="number" inputmode="decimal" step="0.01" min="0"></label></div>
-    <p class="hint" id="wPrev"></p>`, `<button class="btn pri big" id="wAdd">Add</button>`);
-  const wq = $('#wq', m), wa = $('#wa', m), prev = $('#wPrev', m);
-  const show = () => { const q = C.parseQty(wq.value, pr.unit); prev.textContent = q ? `${fmtQty(q, pr.unit)} = ${money(Math.round(q * pr.pricePaise))}` : ''; };
-  wq.oninput = () => { wa.value = ''; show(); };
-  wa.oninput = () => { const a = C.parsePaise(wa.value); wq.value = a ? (Math.round((a / pr.pricePaise) * 1000) / 1000) : ''; show(); };
-  m.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { m.close(); addProduct(pr, Number(b.dataset.q)); });
-  const add = () => { const q = C.parseQty(wq.value, pr.unit); if (!q) return toast('Enter a quantity'); m.close(); addProduct(pr, q); };
-  $('#wAdd', m).onclick = add; wq.onkeydown = wa.onkeydown = e => e.key === 'Enter' && add();
-}
-function customItemModal() {
-  const s = S.settings, reg = s.regime === 'regular';
-  const m = modal(t('custom'), `<label>Item name<input id="ciName" maxlength="60" value="Item" autofocus></label>
+    <p class="hint" id="wPrev"></p>`,'<button class="btn pri big" id="wAdd">Add</button>'),o=r("#wq",s),n=r("#wa",s),l=r("#wPrev",s),c=()=>{const b=p.parseQty(o.value,e.unit);l.textContent=b?`${ae(b,e.unit)} = ${v(Math.round(b*e.pricePaise))}`:""};o.oninput=()=>{n.value="",c()},n.oninput=()=>{const b=p.parsePaise(n.value);o.value=b?Math.round(b/e.pricePaise*1e3)/1e3:"",c()},s.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>{s.close(),ge(e,Number(b.dataset.q))});const u=()=>{const b=p.parseQty(o.value,e.unit);if(!b)return w("Enter a quantity");s.close(),ge(e,b)};r("#wAdd",s).onclick=u,o.onkeydown=n.onkeydown=b=>b.key==="Enter"&&u()}function vs(){const e=a.settings,t=e.regime==="regular",i=R(S("custom"),`<label>Item name<input id="ciName" maxlength="60" value="Item" autofocus></label>
     <div class="grid2"><label>Price (₹, incl. GST)<input id="ciPrice" type="number" inputmode="decimal" step="0.01"></label>
     <label>Quantity<input id="ciQty" type="number" inputmode="numeric" value="1" min="1"></label></div>
-    ${reg ? `<div class="grid2"><label>GST rate<select id="ciRate">${rateOptions(5)}</select></label><label>HSN code${s.turnoverAbove5Cr ? ' (6 digits)' : ''}<input id="ciHsn" inputmode="numeric" maxlength="8"></label></div>` : ''}`,
-    `<button class="btn pri big" id="ciAdd">Add to bill</button>`);
-  $('#ciAdd', m).onclick = () => {
-    const price = C.parsePaise($('#ciPrice', m).value), qty = C.parseQty($('#ciQty', m).value, 'PCS');
-    if (!price || !qty) return toast('Enter price and quantity');
-    S.cart.lines.push({ uid: uid(), productId: null, name: $('#ciName', m).value.trim() || 'Item', hsn: reg ? $('#ciHsn', m).value.trim() : '', unit: 'NOS', qty,
-      pricePaise: price, mrpPaise: null, gstRate: reg ? Number($('#ciRate', m).value) : 0, cessRate: 0, priceIncludesTax: true, discountPaise: 0 });
-    m.close(); saveCart(); renderCart();
-  };
-}
-function renderCart() {
-  const el = $('#cart'); if (!el) return;
-  const wasOpen = el.classList.contains('open');
-  const bill = currentBill(), cust = customerById(S.cart.customerId), reg = S.settings.regime === 'regular';
-  const items = S.cart.lines.length;
-  el.innerHTML = `<div class="cart-head">
+    ${t?`<div class="grid2"><label>GST rate<select id="ciRate">${Be(5)}</select></label><label>HSN code${e.turnoverAbove5Cr?" (6 digits)":""}<input id="ciHsn" inputmode="numeric" maxlength="8"></label></div>`:""}`,'<button class="btn pri big" id="ciAdd">Add to bill</button>');r("#ciAdd",i).onclick=()=>{const s=p.parsePaise(r("#ciPrice",i).value),o=p.parseQty(r("#ciQty",i).value,"PCS");if(!s||!o)return w("Enter price and quantity");a.cart.lines.push({uid:U(),productId:null,name:r("#ciName",i).value.trim()||"Item",hsn:t?r("#ciHsn",i).value.trim():"",unit:"NOS",qty:o,pricePaise:s,mrpPaise:null,gstRate:t?Number(r("#ciRate",i).value):0,cessRate:0,priceIncludesTax:!0,discountPaise:0}),i.close(),W(),Q()}}function Q(){const e=r("#cart");if(!e)return;const t=e.classList.contains("open"),i=la(),s=ee(a.cart.customerId),o=a.settings.regime==="regular",n=a.cart.lines.length;e.innerHTML=`<div class="cart-head">
       <button class="btn sm ghost cart-close" id="cartClose">‹ Items</button>
-      <div class="cart-title"><b>Current bill</b><small>${items ? `${items} line${items > 1 ? 's' : ''}` : 'No items yet'}</small></div>
-      <button class="cust-btn" id="pickCust">👤 ${cust ? esc(cust.name) + (balanceOf(cust.id) > 0 ? ` · <span class="owes">${money(balanceOf(cust.id))}</span>` : '') : esc(t('walkin'))}</button>
+      <div class="cart-title"><b>Current bill</b><small>${n?`${n} line${n>1?"s":""}`:"No items yet"}</small></div>
+      <button class="cust-btn" id="pickCust">👤 ${s?d(s.name)+(Y(s.id)>0?` · <span class="owes">${v(Y(s.id))}</span>`:""):d(S("walkin"))}</button>
       <button class="btn sm ghost" id="billOpts" aria-label="Bill options">⋯</button></div>
-    ${bill.interState ? `<div class="alert warn" style="margin:8px 14px 0">Delivery to ${esc(C.STATES[bill.placeOfSupply])} — IGST applies</div>` : ''}
+    ${i.interState?`<div class="alert warn" style="margin:8px 14px 0">Delivery to ${d(p.STATES[i.placeOfSupply])} — IGST applies</div>`:""}
     <div class="cart-cols" aria-hidden="true"><span>Item</span><span>Qty</span><span>Price</span><span>Total</span></div>
-    <div class="cart-lines">${items ? bill.lines.map((l, i) => {
-      const u = S.cart.lines[i].uid, loose = C.LOOSE_UNITS.has(l.unit), manual = l.discount - (l.promoPaise || 0);
-      return `<div class="cline${u === S.newLine ? ' new' : ''}">
-        <button class="cl-name" data-edit="${u}"><div class="cn">${esc(l.name)}</div>
-          <div class="cm num"><span class="cl-unit">${money(l.pricePaise)}${loose ? '/' + unitShort(l.unit) : ''} · </span>${reg ? `GST ${l.gstRate}%` : ''}${manual > 0 ? ` · −${money(manual)}` : ''}</div>
-          ${l.promoPaise ? `<div class="cl-offer">🏷 ${esc(l.promoLabel)} · −${money(l.promoPaise)}</div>` : ''}</button>
-        <div class="cl-qty qty">${loose ? `<span class="num">${fmtQty(l.qty, l.unit)}</span><button data-edit="${u}" aria-label="Edit">✎</button>` :
-          `<button data-dec="${u}" aria-label="Less">−</button><span class="num">${l.qty}</span><button data-inc="${u}" aria-label="More">+</button>`}</div>
-        <div class="cl-price num">${money(l.pricePaise)}${loose ? '<small>/' + unitShort(l.unit) + '</small>' : ''}</div>
-        <div class="cl-total ct num">${money(l.total)}</div>
-      </div>`; }).join('') : `<div class="empty"><div class="empty-icon">🧾</div><b>${esc(t('empty'))}</b><span class="hint">Tap items, scan a barcode or use the keypad.</span></div>`}</div>
+    <div class="cart-lines">${n?i.lines.map((c,u)=>{const b=a.cart.lines[u].uid,h=p.LOOSE_UNITS.has(c.unit),y=c.discount-(c.promoPaise||0);return`<div class="cline${b===a.newLine?" new":""}">
+        <button class="cl-name" data-edit="${b}"><div class="cn">${d(c.name)}</div>
+          <div class="cm num"><span class="cl-unit">${v(c.pricePaise)}${h?"/"+te(c.unit):""} · </span>${o?`GST ${c.gstRate}%`:""}${y>0?` · −${v(y)}`:""}</div>
+          ${c.promoPaise?`<div class="cl-offer">🏷 ${d(c.promoLabel)} · −${v(c.promoPaise)}</div>`:""}</button>
+        <div class="cl-qty qty">${h?`<span class="num">${ae(c.qty,c.unit)}</span><button data-edit="${b}" aria-label="Edit">✎</button>`:`<button data-dec="${b}" aria-label="Less">−</button><span class="num">${c.qty}</span><button data-inc="${b}" aria-label="More">+</button>`}</div>
+        <div class="cl-price num">${v(c.pricePaise)}${h?"<small>/"+te(c.unit)+"</small>":""}</div>
+        <div class="cl-total ct num">${v(c.total)}</div>
+      </div>`}).join(""):`<div class="empty"><div class="empty-icon">🧾</div><b>${d(S("empty"))}</b><span class="hint">Tap items, scan a barcode or use the keypad.</span></div>`}</div>
     <div class="checkout-foot">
-    ${isMetal() && items ? `<div class="cart-tools">${Metal.feeButtons()}${S.cart.lines.some(l => l.metal) ? '<button class="btn sm" id="cutSlip">🖨 Cutting slip for the saw</button>' : ''}</div>` : ''}
+    ${E()&&n?`<div class="cart-tools">${L.feeButtons()}${a.cart.lines.some(c=>c.metal)?'<button class="btn sm" id="cutSlip">🖨 Cutting slip for the saw</button>':""}</div>`:""}
     <div class="totals num">
-      ${bill.lines.some(l => l.promoPaise) ? `<div class="save"><span>🏷 Offer savings</span><span>−${money(bill.lines.reduce((a, l) => a + (l.promoPaise || 0), 0))}</span></div>` : ''}
-      ${bill.discount - bill.lines.reduce((a, l) => a + (l.promoPaise || 0), 0) > 0 ? `<div><span>Discount</span><span>−${money(bill.discount - bill.lines.reduce((a, l) => a + (l.promoPaise || 0), 0))}</span></div>` : ''}
-      ${reg ? `<div><span>Taxable value</span><span>${money(bill.taxable)}</span></div>
-        ${bill.interState ? `<div><span>IGST</span><span>${money(bill.igst)}</span></div>` : `<div><span>CGST</span><span>${money(bill.cgst)}</span></div><div><span>${bill.stateTaxLabel}</span><span>${money(bill.sgst)}</span></div>`}
-        ${bill.cess ? `<div><span>Cess</span><span>${money(bill.cess)}</span></div>` : ''}` : ''}
-      ${bill.roundOff ? `<div><span>Round off</span><span>${bill.roundOff > 0 ? '+' : '−'}${money(Math.abs(bill.roundOff))}</span></div>` : ''}
-      <div class="grand"><span>${esc(t('total'))}</span><span>${money(bill.grandTotal)}</span></div>
+      ${i.lines.some(c=>c.promoPaise)?`<div class="save"><span>🏷 Offer savings</span><span>−${v(i.lines.reduce((c,u)=>c+(u.promoPaise||0),0))}</span></div>`:""}
+      ${i.discount-i.lines.reduce((c,u)=>c+(u.promoPaise||0),0)>0?`<div><span>Discount</span><span>−${v(i.discount-i.lines.reduce((c,u)=>c+(u.promoPaise||0),0))}</span></div>`:""}
+      ${o?`<div><span>Taxable value</span><span>${v(i.taxable)}</span></div>
+        ${i.interState?`<div><span>IGST</span><span>${v(i.igst)}</span></div>`:`<div><span>CGST</span><span>${v(i.cgst)}</span></div><div><span>${i.stateTaxLabel}</span><span>${v(i.sgst)}</span></div>`}
+        ${i.cess?`<div><span>Cess</span><span>${v(i.cess)}</span></div>`:""}`:""}
+      ${i.roundOff?`<div><span>Round off</span><span>${i.roundOff>0?"+":"−"}${v(Math.abs(i.roundOff))}</span></div>`:""}
+      <div class="grand"><span>${d(S("total"))}</span><span>${v(i.grandTotal)}</span></div>
     </div>
     <div class="cart-actions">
-      <button class="btn" id="holdBtn">${S.held.length && !items ? `Recall (${S.held.length})` : esc(t('hold'))}</button>
-      <button class="btn bad" id="clearBtn"${items ? '' : ' disabled'}>${esc(t('clear'))}</button>
-      <button class="btn pri big" id="payBtn"${items ? '' : ' disabled'}>${esc(t('pay'))} ${money(bill.grandTotal)}</button>
-    </div></div>`;
-  S.newLine = null;
-  if (wasOpen && items) el.classList.add('open');
-  if (S.billMode === 'items') renderGrid();
-  const bar = $('#cartBar');
-  if (bar) { bar.hidden = !items; bar.innerHTML = `<span>${items} item${items > 1 ? 's' : ''}</span><span>${money(bill.grandTotal)} ›</span>`; }
-  $('#cartClose').onclick = () => el.classList.remove('open');
-  $('#pickCust').onclick = () => pickCustomer(async id => { await setBillCustomer(id); renderCart(); });
-  $('#billOpts').onclick = billOptions;
-  el.querySelectorAll('[data-inc]').forEach(b => b.onclick = () => { S.cart.lines.find(l => l.uid === b.dataset.inc).qty++; saveCart(); renderCart(); });
-  el.querySelectorAll('[data-dec]').forEach(b => b.onclick = () => {
-    const l = S.cart.lines.find(x => x.uid === b.dataset.dec);
-    if (l.qty > 1) l.qty--; else S.cart.lines = S.cart.lines.filter(x => x !== l && x.linkedTo !== l.uid);
-    saveCart(); renderCart();
-  });
-  el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editLine(b.dataset.edit));
-  $('#clearBtn').onclick = async () => { if (await confirmBox('Clear bill?', 'Remove all items from this bill?', 'Clear', true)) { S.cart = newCart(); saveCart(); renderCart(); } };
-  el.querySelectorAll('[data-fee]').forEach(b => b.onclick = () => Metal.feeModal(b.dataset.fee));
-  $('#cutSlip')?.addEventListener('click', () => Metal.printSlip(S.cart.lines, customerById(S.cart.customerId)?.name || ''));
-  $('#holdBtn').onclick = holdOrRecall;
-  $('#payBtn').onclick = openPayment;
-}
-function editLine(lineUid) {
-  const l = S.cart.lines.find(x => x.uid === lineUid); if (!l) return;
-  if (l.metal) return Metal.editLine(l);
-  if (l.charge && isMetal() && Metal.feeModal(l.charge)) return;
-  const loose = C.LOOSE_UNITS.has(l.unit);
-  const m = modal(l.name, `<div class="grid2">
-      <label>Quantity${loose ? ` (${unitShort(l.unit)})` : ''}<input id="elQ" type="number" inputmode="decimal" step="${loose ? '0.001' : '1'}" value="${l.qty}" autofocus></label>
-      <label>Price per ${unitShort(l.unit)} (₹)<input id="elP" type="number" inputmode="decimal" step="0.01" value="${C.plain(l.pricePaise)}"></label></div>
-    <label>Discount on this line (₹)<input id="elD" type="number" inputmode="decimal" step="0.01" value="${l.discountPaise ? C.plain(l.discountPaise) : ''}"></label>
-    ${l.mrpPaise ? `<p class="hint">MRP ${money(l.mrpPaise)} — selling above MRP is not allowed.</p>` : ''}`,
-    `<button class="btn bad" id="elDel">Remove</button><span class="grow"></span><button class="btn pri" id="elSave">Save</button>`);
-  $('#elDel', m).onclick = () => { S.cart.lines = S.cart.lines.filter(x => x !== l); m.close(); saveCart(); renderCart(); };
-  $('#elSave', m).onclick = () => {
-    const q = C.parseQty($('#elQ', m).value, l.unit), p = C.parsePaise($('#elP', m).value), d = $('#elD', m).value ? C.parsePaise($('#elD', m).value) : 0;
-    if (!q || p == null || d == null) return toast('Check the numbers');
-    const test = { ...l, pricePaise: p };
-    if (l.mrpPaise && C.inclusiveUnitPrice(test, S.settings.regime) > l.mrpPaise) return toast(`Price cannot be above MRP ${money(l.mrpPaise)}`);
-    if (d > Math.round(p * q)) return toast('Discount is more than the line amount');
-    Object.assign(l, { qty: q, pricePaise: p, discountPaise: d }); m.close(); saveCart(); renderCart();
-  };
-}
-function billOptions() {
-  const reg = S.settings.regime === 'regular';
-  const m = modal('Bill options', `
-    <label>Discount on whole bill (₹)<input id="boD" type="number" inputmode="decimal" step="0.01" value="${S.cart.billDiscountPaise ? C.plain(S.cart.billDiscountPaise) : ''}"></label>
+      <button class="btn" id="holdBtn">${a.held.length&&!n?`Recall (${a.held.length})`:d(S("hold"))}</button>
+      <button class="btn bad" id="clearBtn"${n?"":" disabled"}>${d(S("clear"))}</button>
+      <button class="btn pri big" id="payBtn"${n?"":" disabled"}>${d(S("pay"))} ${v(i.grandTotal)}</button>
+    </div></div>`,a.newLine=null,t&&n&&e.classList.add("open"),a.billMode==="items"&&Se();const l=r("#cartBar");l&&(l.hidden=!n,l.innerHTML=`<span>${n} item${n>1?"s":""}</span><span>${v(i.grandTotal)} ›</span>`),r("#cartClose").onclick=()=>e.classList.remove("open"),r("#pickCust").onclick=()=>Tt(async c=>{await pa(c),Q()}),r("#billOpts").onclick=ys,e.querySelectorAll("[data-inc]").forEach(c=>c.onclick=()=>{a.cart.lines.find(u=>u.uid===c.dataset.inc).qty++,W(),Q()}),e.querySelectorAll("[data-dec]").forEach(c=>c.onclick=()=>{const u=a.cart.lines.find(b=>b.uid===c.dataset.dec);u.qty>1?u.qty--:a.cart.lines=a.cart.lines.filter(b=>b!==u&&b.linkedTo!==u.uid),W(),Q()}),e.querySelectorAll("[data-edit]").forEach(c=>c.onclick=()=>gs(c.dataset.edit)),r("#clearBtn").onclick=async()=>{await J("Clear bill?","Remove all items from this bill?","Clear",!0)&&(a.cart=ce(),W(),Q())},e.querySelectorAll("[data-fee]").forEach(c=>c.onclick=()=>L.feeModal(c.dataset.fee)),r("#cutSlip")?.addEventListener("click",()=>L.printSlip(a.cart.lines,ee(a.cart.customerId)?.name||"")),r("#holdBtn").onclick=$s,r("#payBtn").onclick=Ct}function gs(e){const t=a.cart.lines.find(o=>o.uid===e);if(!t)return;if(t.metal)return L.editLine(t);if(t.charge&&E()&&L.feeModal(t.charge))return;const i=p.LOOSE_UNITS.has(t.unit),s=R(t.name,`<div class="grid2">
+      <label>Quantity${i?` (${te(t.unit)})`:""}<input id="elQ" type="number" inputmode="decimal" step="${i?"0.001":"1"}" value="${t.qty}" autofocus></label>
+      <label>Price per ${te(t.unit)} (₹)<input id="elP" type="number" inputmode="decimal" step="0.01" value="${p.plain(t.pricePaise)}"></label></div>
+    <label>Discount on this line (₹)<input id="elD" type="number" inputmode="decimal" step="0.01" value="${t.discountPaise?p.plain(t.discountPaise):""}"></label>
+    ${t.mrpPaise?`<p class="hint">MRP ${v(t.mrpPaise)} — selling above MRP is not allowed.</p>`:""}`,'<button class="btn bad" id="elDel">Remove</button><span class="grow"></span><button class="btn pri" id="elSave">Save</button>');r("#elDel",s).onclick=()=>{a.cart.lines=a.cart.lines.filter(o=>o!==t),s.close(),W(),Q()},r("#elSave",s).onclick=()=>{const o=p.parseQty(r("#elQ",s).value,t.unit),n=p.parsePaise(r("#elP",s).value),l=r("#elD",s).value?p.parsePaise(r("#elD",s).value):0;if(!o||n==null||l==null)return w("Check the numbers");const c={...t,pricePaise:n};if(t.mrpPaise&&p.inclusiveUnitPrice(c,a.settings.regime)>t.mrpPaise)return w(`Price cannot be above MRP ${v(t.mrpPaise)}`);if(l>Math.round(n*o))return w("Discount is more than the line amount");Object.assign(t,{qty:o,pricePaise:n,discountPaise:l}),s.close(),W(),Q()}}function ys(){const e=a.settings.regime==="regular",t=R("Bill options",`
+    <label>Discount on whole bill (₹)<input id="boD" type="number" inputmode="decimal" step="0.01" value="${a.cart.billDiscountPaise?p.plain(a.cart.billDiscountPaise):""}"></label>
     <p class="hint">Discount given on the bill reduces the taxable value (GST s.15).</p>
-    ${reg ? `<label>Place of supply<select id="boPos">${stateOptions(S.cart.placeOfSupply || S.settings.stateCode)}</select></label>
-    <p class="hint">Counter sales are always in your state (CGST + ${C.stateTaxLabel(S.settings.stateCode)}). Change only when you deliver goods to another state (IGST).</p>` : ''}`,
-    `<button class="btn pri" id="boSave">Apply</button>`);
-  $('#boSave', m).onclick = () => {
-    const d = $('#boD', m).value ? C.parsePaise($('#boD', m).value) : 0;
-    if (d == null) return toast('Check the discount');
-    S.cart.billDiscountPaise = d;
-    if (reg) S.cart.placeOfSupply = $('#boPos', m).value === S.settings.stateCode ? null : $('#boPos', m).value;
-    m.close(); saveCart(); renderCart();
-  };
-}
-async function holdOrRecall() {
-  if (S.cart.lines.length) {
-    if (S.held.length >= 10) return toast('Up to 10 bills can be on hold');
-    S.held.push({ id: uid(), at: Date.now(), cart: S.cart });
-    S.cart = newCart(); await db.kvSet('held', S.held); saveCart(); renderCart(); toast('Bill on hold');
-    return;
-  }
-  if (!S.held.length) return toast('No bills on hold');
-  const m = modal('Bills on hold', `<div class="list">${S.held.map(h => {
-    const b = C.computeBill(pricedLines(h.cart.lines), { ...billCtx(), placeOfSupply: h.cart.placeOfSupply || S.settings.stateCode, billDiscountPaise: h.cart.billDiscountPaise });
-    return `<button class="li" data-h="${h.id}"><div class="grow"><div class="t1">${money(b.grandTotal)} · ${h.cart.lines.length} items</div><div class="t2">${C.displayDateTime(h.at)} ${esc(customerById(h.cart.customerId)?.name || '')}</div></div>›</button>`;
-  }).join('')}</div>`);
-  m.querySelectorAll('[data-h]').forEach(b => b.onclick = async () => {
-    const h = S.held.find(x => x.id === b.dataset.h); S.held = S.held.filter(x => x !== h); S.cart = h.cart;
-    await db.kvSet('held', S.held); saveCart(); m.close(); renderCart();
-  });
-}
-
-/* ---------- barcode: USB/Bluetooth scanners type fast and press Enter ---------- */
-let scanBuf = '', scanAt = 0;
-document.addEventListener('keydown', e => {
-  if (S.page !== 'bill' || !S.settings || $('#modalRoot').children.length) return;
-  const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  if (S.billMode === 'keypad' && isMetal()) return;
-  if (S.billMode === 'keypad') { const map = { Enter: 'add', Backspace: '⌫', Escape: 'C', '*': 'qty' }; const k = /^[\d.]$/.test(e.key) ? e.key : map[e.key]; if (k) { e.preventDefault(); keypadPress(k); } return; }
-  const now = Date.now();
-  if (now - scanAt > 80) scanBuf = '';
-  scanAt = now;
-  if (e.key === 'Enter' && scanBuf.length >= 4) {
-    const hit = S.products.find(x => x.active !== false && x.barcode === scanBuf) || (isMetal() && Metal.materialForBarcode(scanBuf));
-    if (isMetal() && Metal.BAR_CODE_RE.test(scanBuf)) Metal.cutByBarCode(scanBuf);
-    else hit ? addProduct(hit) : toast(`Barcode ${scanBuf} not found`);
-    scanBuf = ''; e.preventDefault();
-  } else if (e.key.length === 1) scanBuf += e.key;
-});
-async function cameraScan() {
-  let stream, stop = false;
-  const m = modal('Scan barcode', `<video class="scan" playsinline muted autoplay></video><p class="hint">Point the camera at the barcode.</p>`, '', { onClose: () => { stop = true; stream?.getTracks().forEach(tr => tr.stop()); } });
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-    const v = $('video', m); v.srcObject = stream; await v.play();
-    const det = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'] });
-    while (!stop) {
-      const codes = await det.detect(v).catch(() => []);
-      if (codes[0]) {
-        const code = codes[0].rawValue, hit = S.products.find(x => x.barcode === code);
-        m.close();
-        if (hit) addProduct(hit); else if (await confirmBox('New barcode', `No item has barcode ${code}. Add a new item?`, 'Add item')) productModal({ barcode: code });
-        return;
-      }
-      await new Promise(r => setTimeout(r, 200));
-    }
-  } catch (err) { m.close(); toast('Camera not available: ' + err.message); }
-}
-
-/* ================= customers ================= */
-function pickCustomer(onPick) {
-  const m = modal(t('customer'), `<input id="pcQ" type="search" placeholder="Name, phone or GSTIN" autofocus>
-    <div class="list" id="pcList" style="margin-top:10px"></div>`,
-    `<button class="btn ghost" id="pcWalk">${esc(t('walkin'))}</button><button class="btn pri" id="pcNew">＋ New customer</button>`);
-  const draw = () => {
-    const q = $('#pcQ', m).value.trim().toLowerCase();
-    const list = S.customers.filter(c => !c.deleted && (!q || c.name.toLowerCase().includes(q) || (c.phone || '').includes(q) || (c.gstin || '').toLowerCase().includes(q))).slice(0, 50);
-    $('#pcList', m).innerHTML = list.map(c => { const b = balanceOf(c.id); return `<button class="li" data-c="${c.id}"><div class="grow"><div class="t1">${esc(c.name)}</div><div class="t2">${esc(c.phone || '')} ${c.gstin ? '· ' + esc(c.gstin) : ''}</div></div>${b ? `<span class="${b > 0 ? 'owes' : 'clear'} num">${money(Math.abs(b))}</span>` : ''}</button>`; }).join('') || '<p class="hint">No customers yet.</p>';
-    m.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { m.close(); onPick(b.dataset.c); });
-  };
-  $('#pcQ', m).oninput = draw; draw();
-  $('#pcWalk', m).onclick = () => { m.close(); onPick(null); };
-  $('#pcNew', m).onclick = () => { m.close(); customerModal({}, c => onPick(c.id)); };
-}
-function customerModal(c, onSave) {
-  const m = modal(c.id ? 'Edit customer' : 'New customer', `
-    <label>Name<input id="cuName" maxlength="80" value="${esc(c.name)}" autofocus></label>
-    <div class="grid2"><label>Mobile number<input id="cuPhone" type="tel" inputmode="numeric" maxlength="13" value="${esc(c.phone)}"></label>
-    <label>${W().Udhaar} limit (₹, optional)<input id="cuLimit" type="number" inputmode="decimal" value="${c.creditLimitPaise ? C.plain(c.creditLimitPaise) : ''}"></label></div>
-    <label class="row" style="color:var(--ink)"><input type="checkbox" id="cuConsent" style="width:auto;min-height:auto"${c.waConsent ? ' checked' : ''}> Customer agreed to get bills and reminders on WhatsApp/SMS</label>
+    ${e?`<label>Place of supply<select id="boPos">${lt(a.cart.placeOfSupply||a.settings.stateCode)}</select></label>
+    <p class="hint">Counter sales are always in your state (CGST + ${p.stateTaxLabel(a.settings.stateCode)}). Change only when you deliver goods to another state (IGST).</p>`:""}`,'<button class="btn pri" id="boSave">Apply</button>');r("#boSave",t).onclick=()=>{const i=r("#boD",t).value?p.parsePaise(r("#boD",t).value):0;if(i==null)return w("Check the discount");a.cart.billDiscountPaise=i,e&&(a.cart.placeOfSupply=r("#boPos",t).value===a.settings.stateCode?null:r("#boPos",t).value),t.close(),W(),Q()}}async function $s(){if(a.cart.lines.length){if(a.held.length>=10)return w("Up to 10 bills can be on hold");a.held.push({id:U(),at:Date.now(),cart:a.cart}),a.cart=ce(),await A.kvSet("held",a.held),W(),Q(),w("Bill on hold");return}if(!a.held.length)return w("No bills on hold");const e=R("Bills on hold",`<div class="list">${a.held.map(t=>{const i=p.computeBill(ra(t.cart.lines),{...oa(),placeOfSupply:t.cart.placeOfSupply||a.settings.stateCode,billDiscountPaise:t.cart.billDiscountPaise});return`<button class="li" data-h="${t.id}"><div class="grow"><div class="t1">${v(i.grandTotal)} · ${t.cart.lines.length} items</div><div class="t2">${p.displayDateTime(t.at)} ${d(ee(t.cart.customerId)?.name||"")}</div></div>›</button>`}).join("")}</div>`);e.querySelectorAll("[data-h]").forEach(t=>t.onclick=async()=>{const i=a.held.find(s=>s.id===t.dataset.h);a.held=a.held.filter(s=>s!==i),a.cart=i.cart,await A.kvSet("held",a.held),W(),e.close(),Q()})}let ie="",ua=0;document.addEventListener("keydown",e=>{if(a.page!=="bill"||!a.settings||r("#modalRoot").children.length)return;const t=document.activeElement?.tagName;if(t==="INPUT"||t==="TEXTAREA"||t==="SELECT"||a.billMode==="keypad"&&E())return;if(a.billMode==="keypad"){const s={Enter:"add",Backspace:"⌫",Escape:"C","*":"qty"},o=/^[\d.]$/.test(e.key)?e.key:s[e.key];o&&(e.preventDefault(),da(o));return}const i=Date.now();if(i-ua>80&&(ie=""),ua=i,e.key==="Enter"&&ie.length>=4){const s=a.products.find(o=>o.active!==!1&&o.barcode===ie)||E()&&L.materialForBarcode(ie);E()&&L.BAR_CODE_RE.test(ie)?L.cutByBarCode(ie):s?ge(s):w(`Barcode ${ie} not found`),ie="",e.preventDefault()}else e.key.length===1&&(ie+=e.key)});async function ws(){let e,t=!1;const i=R("Scan barcode",'<video class="scan" playsinline muted autoplay></video><p class="hint">Point the camera at the barcode.</p>',"",{onClose:()=>{t=!0,e?.getTracks().forEach(s=>s.stop())}});try{e=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});const s=r("video",i);s.srcObject=e,await s.play();const o=new BarcodeDetector({formats:["ean_13","ean_8","upc_a","upc_e","code_128","code_39","qr_code"]});for(;!t;){const n=await o.detect(s).catch(()=>[]);if(n[0]){const l=n[0].rawValue,c=a.products.find(u=>u.barcode===l);i.close(),c?ge(c):await J("New barcode",`No item has barcode ${l}. Add a new item?`,"Add item")&&Ze({barcode:l});return}await new Promise(l=>setTimeout(l,200))}}catch(s){i.close(),w("Camera not available: "+s.message)}}function Tt(e){const t=R(S("customer"),`<input id="pcQ" type="search" placeholder="Name, phone or GSTIN" autofocus>
+    <div class="list" id="pcList" style="margin-top:10px"></div>`,`<button class="btn ghost" id="pcWalk">${d(S("walkin"))}</button><button class="btn pri" id="pcNew">＋ New customer</button>`),i=()=>{const s=r("#pcQ",t).value.trim().toLowerCase(),o=a.customers.filter(n=>!n.deleted&&(!s||n.name.toLowerCase().includes(s)||(n.phone||"").includes(s)||(n.gstin||"").toLowerCase().includes(s))).slice(0,50);r("#pcList",t).innerHTML=o.map(n=>{const l=Y(n.id);return`<button class="li" data-c="${n.id}"><div class="grow"><div class="t1">${d(n.name)}</div><div class="t2">${d(n.phone||"")} ${n.gstin?"· "+d(n.gstin):""}</div></div>${l?`<span class="${l>0?"owes":"clear"} num">${v(Math.abs(l))}</span>`:""}</button>`}).join("")||'<p class="hint">No customers yet.</p>',t.querySelectorAll("[data-c]").forEach(n=>n.onclick=()=>{t.close(),e(n.dataset.c)})};r("#pcQ",t).oninput=i,i(),r("#pcWalk",t).onclick=()=>{t.close(),e(null)},r("#pcNew",t).onclick=()=>{t.close(),Pt({},s=>e(s.id))}}function Pt(e,t){const i=R(e.id?"Edit customer":"New customer",`
+    <label>Name<input id="cuName" maxlength="80" value="${d(e.name)}" autofocus></label>
+    <div class="grid2"><label>Mobile number<input id="cuPhone" type="tel" inputmode="numeric" maxlength="13" value="${d(e.phone)}"></label>
+    <label>${_().Udhaar} limit (₹, optional)<input id="cuLimit" type="number" inputmode="decimal" value="${e.creditLimitPaise?p.plain(e.creditLimitPaise):""}"></label></div>
+    <label class="row" style="color:var(--ink)"><input type="checkbox" id="cuConsent" style="width:auto;min-height:auto"${e.waConsent?" checked":""}> Customer agreed to get bills and reminders on WhatsApp/SMS</label>
     <h3>For GST bills (optional)</h3>
-    <label>GSTIN (business customer)<input id="cuGstin" maxlength="15" autocapitalize="characters" value="${esc(c.gstin)}"></label>
-    <label>Address<textarea id="cuAddr" rows="2" maxlength="250">${esc(c.address)}</textarea></label>
-    <div class="grid2"><label>State<select id="cuState"><option value="">—</option>${stateOptions(c.stateCode || '')}</select></label>
-    <label>PAN (needed for bills above ₹2 lakh)<input id="cuPan" maxlength="10" autocapitalize="characters" value="${esc(c.pan)}"></label></div>
-    <p class="hint">Only collect what you need. Customer data stays on this device (DPDP Act 2023).</p><div id="cuErr"></div>`,
-    `<button class="btn pri" id="cuSave">Save</button>`);
-  $('#cuGstin', m).oninput = e => { const g = C.validateGstin(e.target.value); if (g.ok) { $('#cuState', m).value = g.stateCode; if (!$('#cuPan', m).value) $('#cuPan', m).value = g.pan; } };
-  $('#cuSave', m).onclick = async () => {
-    const v = id => $(id, m).value.trim(), errs = [];
-    const rec = { ...c, id: c.id || uid(), name: v('#cuName'), phone: v('#cuPhone'), gstin: v('#cuGstin').toUpperCase(), address: v('#cuAddr'),
-      stateCode: v('#cuState'), pan: v('#cuPan').toUpperCase(), waConsent: $('#cuConsent', m).checked, createdAt: c.createdAt || Date.now(),
-      creditLimitPaise: v('#cuLimit') ? C.parsePaise(v('#cuLimit')) : null };
-    if (!rec.name) errs.push('Enter a name.');
-    if (rec.phone) { const ph = C.validatePhone(rec.phone); if (!ph) errs.push('Mobile number should be 10 digits starting with 6–9.'); else rec.phone = ph; }
-    if (rec.gstin) { const g = C.validateGstin(rec.gstin); if (!g.ok) errs.push(g.error); }
-    if (rec.pan && !C.validatePan(rec.pan)) errs.push('PAN should look like ABCDE1234F.');
-    if (rec.phone && S.customers.some(x => x.id !== rec.id && !x.deleted && x.phone === rec.phone)) errs.push('Another customer has this number.');
-    $('#cuErr', m).innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join('');
-    if (errs.length) return;
-    await db.put('customers', rec);
-    S.customers = S.customers.filter(x => x.id !== rec.id).concat(rec);
-    m.close(); onSave?.(rec);
-  };
-}
-
-/* ================= payment ================= */
-function openPayment() {
-  const bill = currentBill();
-  const cust = customerById(S.cart.customerId);
-  const payments = [];
-  let mode = 'cash', upiView = null;
-  const m = modal(t('pay'), '<div id="payBody"></div>', '<div id="payFoot" class="row" style="width:100%"></div>', { wide: true });
-  const body = $('#payBody', m), foot = $('#payFoot', m);
-  const draw = () => {
-    const st = C.paymentState(bill.grandTotal, payments);
-    const issues = C.checkoutIssues({ bill, settings: S.settings, customer: cust || {}, payments });
-    m.guard = null;
-    if (upiView) return upiView.via === 'edc' ? drawEdc(upiView) : upiView.via === 'device' ? drawDeviceUpi(upiView) : upiView.via === 'gateway' ? drawGatewayUpi(upiView) : drawUpi(upiView);
-    body.innerHTML = `
-      <div class="due num">${st.due ? money(st.due) : st.change ? `Change ${money(st.change)}` : '✓ Paid'}</div>
-      <p class="hint" style="text-align:center">${st.due ? 'Balance to collect' : st.change ? 'Give back to customer' : ''} · Bill ${money(bill.grandTotal)}</p>
-      ${payments.length ? `<div class="paylist num">${payments.map((p, i) => `<div><span>${esc(MODE_LABEL(p.mode))}${p.verified ? ' ✓ verified' : ''}${p.utr ? ` · UTR ${esc(p.utr)}` : ''}${p.app ? ` · ${esc(p.app)}` : p.ref ? ` · ${esc(p.ref)}` : ''}</span><span>${money(p.amountPaise)} <button class="btn sm bad" data-rm="${i}">✕</button></span></div>`).join('')}</div>` : ''}
-      ${st.due ? `<div class="paygrid">${['cash', 'upi', 'card', 'udhaar'].map(k => `<button data-mode="${k}" class="${mode === k ? 'on' : ''}"><span>${{ cash: '💵', upi: '📱', card: '💳', udhaar: '📒' }[k]}</span>${esc(MODE_LABEL(k))}</button>`).join('')}</div>
-      <label>Amount (₹)<input id="payAmt" type="number" inputmode="decimal" step="0.01" value="${C.plain(st.due)}"></label>
-      ${mode === 'cash' ? `<div class="notes">${C.CASH_NOTES.filter(n => n >= st.due || n >= 10000).map(n => `<button data-note="${n}">₹${n / 100}</button>`).join('')}</div>` : ''}
-      ${(mode === 'upi' || mode === 'card') && useEdc() ? `<p class="hint">📟 The amount goes to your PhonePe machine; the customer pays there by UPI QR or card, and the bill finishes by itself${S.edcInfo?.env === 'uat' ? ' (PhonePe TEST mode — no real money)' : ''}.</p>` : ''}
-      ${mode === 'card' && !useEdc() ? `<label>Card slip / approval number (optional)<input id="payRef" maxlength="30"></label><p class="hint">Charge the card on your bank's card machine first, then record it here.</p>` : ''}
-      ${mode === 'udhaar' ? (cust ? `<p class="hint">Will be added to ${esc(cust.name)}'s ${W().khata}. Current balance ${money(balanceOf(cust.id))}${cust.creditLimitPaise ? ` · limit ${money(cust.creditLimitPaise)}` : ''}.</p>` : `<div class="alert warn">Select a customer first. <button class="btn sm" id="payPick">Choose customer</button></div>`) : ''}
-      ${useEdc() ? '' : mode === 'upi' && onDevice() ? `<p class="hint">📟 The customer pays on your payment device (soundbox / card machine) — no QR on this phone.${useGateway() ? ' The app watches your Razorpay account and rings when the amount arrives.' : ''}</p>` : mode === 'upi' && useGateway() ? `<p class="hint">🔔 Auto-confirm is on: the app will ring and finish the bill when the customer pays${S.gwInfo?.mode === 'test' ? ' (Razorpay TEST mode — no real money)' : ''}.</p>` : mode === 'upi' && !S.settings.upiVpa ? '<div class="alert warn">Add your UPI ID in Settings to show a QR code.</div>' : ''}` : ''}
-      ${issues.blocking.map(x => `<div class="alert bad">${esc(metalWords() ? x.replace('udhaar (credit)', 'credit') : x)}</div>`).join('')}${issues.warnings.map(x => `<div class="alert warn">${esc(x)}</div>`).join('')}`;
-    const canDone = !st.due && !issues.blocking.length;
-    foot.innerHTML = st.due
-      ? `<button class="btn ghost" data-close>Back</button><span class="grow"></span>${payments.length ? '' : `<button class="btn" id="payExact">Exact cash ${money(st.due)}</button>`}<button class="btn pri big" id="payAdd">${(mode === 'upi' || mode === 'card') && useEdc() ? '📟 Send to PhonePe machine' : mode === 'upi' ? (onDevice() ? 'Collect on payment device' : 'Show UPI QR') : 'Add ' + esc(MODE_LABEL(mode))}</button>`
-      : `<button class="btn ghost" id="payUndo">Change payment</button><span class="grow"></span><button class="btn ok big" id="payDone"${canDone ? '' : ' disabled'}>Complete sale ✓</button>`;
-    // UPI opens its QR (or the payment device / PhonePe machine) straight away for the balance due; Card starts the
-    // linked PhonePe terminal straight away. Back returns here, where a part amount can be typed instead.
-    body.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
-      mode = b.dataset.mode;
-      if (mode === 'upi' || (mode === 'card' && useEdc())) return startDigital(mode, st.due);
-      draw();
-    });
-    body.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { payments.splice(Number(b.dataset.rm), 1); draw(); });
-    body.querySelectorAll('[data-note]').forEach(b => b.onclick = () => { payments.push({ mode: 'cash', amountPaise: Number(b.dataset.note) }); draw(); });
-    $('#payPick', body)?.addEventListener('click', () => pickCustomer(async id => { m.close(); await setBillCustomer(id); renderCart(); openPayment(); }));
-    $('#payExact', foot)?.addEventListener('click', () => { payments.push({ mode: 'cash', amountPaise: st.due }); draw(); });
-    $('#payUndo', foot)?.addEventListener('click', () => { payments.length = 0; draw(); });
-    $('#payDone', foot)?.addEventListener('click', async () => { $('#payDone', foot).disabled = true; m.close(); await completeSale(bill, payments, st.change); });
-    $('#payAdd', foot)?.addEventListener('click', () => {
-      const amt = C.parsePaise($('#payAmt', body).value);
-      if (!amt) return toast('Enter an amount');
-      if (mode !== 'cash' && amt > st.due) return toast('Only cash can be more than the balance (for change)');
-      if (mode === 'udhaar') {
-        if (!cust) return toast('Select a customer');
-        if (cust.creditLimitPaise && balanceOf(cust.id) + amt > cust.creditLimitPaise) return toast(`Over ${W().udhaar} limit of ${money(cust.creditLimitPaise)}`);
-      }
-      if (mode === 'upi' || (mode === 'card' && useEdc())) return startDigital(mode, amt);
-      payments.push({ mode, amountPaise: amt, ref: mode === 'card' ? ($('#payRef', body)?.value.trim() || '') : '' }); draw();
-    });
-  };
-  const startDigital = (how, amt) => {
-    if (!amt) return toast('Nothing left to collect');
-    if (useEdc()) { unlockAudio(); upiView = { amountPaise: amt, via: 'edc' }; return draw(); }
-    if (how !== 'upi') return draw();
-    const via = onDevice() ? 'device' : useGateway() ? 'gateway' : 'own';
-    if (via === 'own' && !S.settings.upiVpa) { draw(); return toast('Add your UPI ID in Settings'); }
-    unlockAudio(); upiView = { amountPaise: amt, via }; return draw();
-  };
-  // A QR (or device request) for a fixed amount is live: no amount field, and leaving needs a deliberate confirm.
-  const lockPayment = amountPaise => {
-    m.guard = () => confirmBox('Stop this payment?', `The ${money(amountPaise)} payment request will be cancelled. Only stop if the customer has NOT paid.`, 'Stop payment', true);
-  };
-  const acceptVerified = async (amountPaise, r, rec = { mode: 'upi', amountPaise, utr: r.utr, ref: r.paymentId, gateway: 'razorpay', verified: true }) => {
-    m.guard = null; announcePayment(amountPaise);
-    payments.push(rec);
-    upiView = null;
-    const st = C.paymentState(bill.grandTotal, payments);
-    const issues = C.checkoutIssues({ bill, settings: S.settings, customer: cust || {}, payments });
-    toast(`✓ ${money(amountPaise)} received`);
-    if (!st.due && !issues.blocking.length) { m.close(); await completeSale(bill, payments, st.change, { showReceipt: true }); } else draw();
-  };
-  const drawEdc = ({ amountPaise }) => {
-    const edc = S.edc; let txn = null, stopped = false, done = false;
-    const say = html => { const el = $('#gwStatus', body); if (el) el.innerHTML = html; };
-    const record = r => ({ mode: r.mode, amountPaise, utr: r.mode === 'upi' && /^\d{12}$/.test(r.reference) ? r.reference : '', ref: r.reference + (r.last4 ? ' ·' + r.last4 : ''), gateway: 'phonepe', verified: true, txn });
-    const finish = r => { done = true; stopped = true; return acceptVerified(amountPaise, null, record(r)); };
-    lockPayment(amountPaise);
-    body.innerHTML = `<div class="upi-box"><div class="upi-amt num">${money(amountPaise)}</div>
-      <p style="font-size:18px">📟 Sending <b>${money(amountPaise)}</b> to your PhonePe machine…</p><div id="gwStatus"></div></div>`;
-    foot.innerHTML = `<button class="btn ghost" id="edcStop">Stop</button><span class="grow"></span>`;
-    // Stop = cancel at PhonePe; if PhonePe says it was already paid, finish the bill instead of losing it.
-    const cancelOrFinish = async () => {
-      if (!txn) return 'cancelled';
-      const c = await edc.cancel(txn);
-      if (c === 'already_paid') { const r = await edc.status(txn, amountPaise).catch(() => null); if (r?.state === 'paid') { await finish(r); return 'paid'; } }
-      return c;
-    };
-    $('#edcStop', foot).onclick = async () => {
-      if (!await m.guard()) return;
-      stopped = true; say('<p class="hint">Cancelling on the machine…</p>');
-      if (await cancelOrFinish() === 'paid') return;
-      m.guard = null; upiView = null; draw();
-    };
-    const retry = (msg) => {
-      m.guard = null; stopped = true;
-      say(`<div class="alert warn">${esc(msg)}</div>`);
-      foot.innerHTML = `<button class="btn ghost" id="edcBack">Back</button><span class="grow"></span><button class="btn pri" id="edcAgain">Send again</button>`;
-      $('#edcBack', foot).onclick = () => { upiView = null; draw(); };
-      $('#edcAgain', foot).onclick = () => draw();
-    };
-    (async () => {
-      try { ({ transactionId: txn } = await edc.startSale({ amountPaise, orderId: `${S.settings.invoicePrefix}-${Date.now().toString(36)}` })); }
-      catch (e) { return retry(e.message || 'Could not reach the machine.'); }
-      if (stopped || !m.isConnected) return cancelOrFinish();
-      body.querySelector('p').innerHTML = `📟 <b>${money(amountPaise)}</b> sent to your PhonePe machine.`;
-      say('<p class="gw-wait">⏳ Accept it on the machine — the customer pays by QR or card there. The app rings and opens the receipt when it is done.</p>');
-      let fails = 0; const until = Date.now() + 10 * 60 * 1000;
-      while (!stopped && m.isConnected && Date.now() < until) {
-        await new Promise(r => setTimeout(r, 3000));
-        if (stopped) return;
-        if (!m.isConnected) break;
-        try {
-          const r = await edc.status(txn, amountPaise); fails = 0;
-          if (r.state === 'paid') return finish(r);
-          if (r.state === 'failed') return retry(`Payment failed on the machine: ${r.message}`);
-          if (r.state === 'expired') return retry('The machine did not pick up the request in time. Check it is switched on, online and in integrated mode, then send again.');
-        } catch (e) {
-          if (e.kind === 'keys') return retry(e.message);
-          if (++fails >= 2) say('<div class="alert warn">Connection problem — still checking with PhonePe…</div>');
-        }
-      }
-      if (done) return;
-      // popup closed or 10 minutes passed: cancel; if it had gone through, still save the bill
-      const c = await cancelOrFinish();
-      if (c !== 'paid' && m.isConnected && !stopped) retry('No payment after 10 minutes — the request was cancelled.');
-    })();
-  };
-  const drawDeviceUpi = ({ amountPaise }) => {
-    const since = Date.now(), gw = useGateway() ? S.gw : null;
-    let stopped = false, paid = false;
-    lockPayment(amountPaise);
-    body.innerHTML = `<div class="upi-box"><div class="upi-amt num">${money(amountPaise)}</div>
-      <p style="font-size:18px">📟 Ask the customer to pay <b>${money(amountPaise)}</b> on your payment device.</p>
-      <div id="gwStatus">${gw ? '<p class="gw-wait">⏳ Watching your Razorpay account — the app will ring and open the receipt when it arrives.</p>' : '<p class="hint">When your soundbox / card machine confirms the payment, tap “Payment received”.</p>'}</div></div>`;
-    foot.innerHTML = `<button class="btn ghost" id="dvBack">Stop</button><span class="grow"></span>${gw || S.settings.upiVpa ? '<button class="btn" id="dvPhone">Show QR on this phone</button>' : ''}<button class="btn ok big" id="dvOk">✓ ${esc(t('received'))}</button>`;
-    const leave = async next => { if (!await m.guard()) return; stopped = true; m.guard = null; upiView = next; draw(); };
-    $('#dvBack', foot).onclick = () => leave(null);
-    $('#dvPhone', foot)?.addEventListener('click', () => leave({ amountPaise, via: gw ? 'gateway' : 'own' }));
-    $('#dvOk', foot).onclick = async () => {
-      if (gw && !await confirmBox('Mark as received?', `The payment has not appeared in your Razorpay account yet. Only continue if your device clearly confirmed ${money(amountPaise)}.`, 'Yes, received')) return;
-      stopped = true; m.guard = null; payments.push({ mode: 'upi', amountPaise, utr: '', ref: 'device' }); upiView = null; draw();
-    };
-    if (!gw && useAlerts()) {
-      $('#gwStatus', body).innerHTML = '<div id="alStatus"><p class="gw-wait">⏳ Watching your payment app alerts — the app will ring and open the receipt when it arrives.</p></div>';
-      const stopWatch = watchAlerts(amountPaise, hit => { stopped = true; alertPaid(amountPaise, hit); }, st => alertState(st));
-      const offWatch = new MutationObserver(() => { if (stopped || !m.isConnected || !$('#dvOk', foot)) { stopWatch(); offWatch.disconnect(); } });
-      offWatch.observe(document.body, { childList: true, subtree: true });
-    }
-    if (!gw) return;
-    (async () => {
-      let fails = 0;
-      const until = since + 20 * 60 * 1000;
-      while (!stopped && m.isConnected && Date.now() < until) {
-        await new Promise(r => setTimeout(r, 3000));
-        if (stopped || !m.isConnected) return;
-        try {
-          const r = await gw.findRecent(amountPaise, since, usedPaymentIds()); fails = 0;
-          if (r.paid && !stopped) { paid = true; stopped = true; return acceptVerified(amountPaise, r); }
-        } catch (e) {
-          const st = $('#gwStatus', body); if (!st) return;
-          if (e.kind === 'keys') { st.innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; return; }
-          if (++fails >= 2) st.innerHTML = '<div class="alert warn">Connection problem — still checking. You can also tap “Payment received” when your device confirms.</div>';
-        }
-      }
-    })();
-  };
-  const drawGatewayUpi = ({ amountPaise }) => {
-    const gw = S.gw, billRef = `${S.settings.invoicePrefix}-${Date.now().toString(36).toUpperCase()}`;
-    let qr = null, stopped = false, paid = false;
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const statusEl = () => $('#gwStatus', body);
-    const say = (html) => { if (statusEl()) statusEl().innerHTML = html; };
-    body.innerHTML = `<div class="upi-box"><div class="upi-amt num">${money(amountPaise)}</div>
+    <label>GSTIN (business customer)<input id="cuGstin" maxlength="15" autocapitalize="characters" value="${d(e.gstin)}"></label>
+    <label>Address<textarea id="cuAddr" rows="2" maxlength="250">${d(e.address)}</textarea></label>
+    <div class="grid2"><label>State<select id="cuState"><option value="">—</option>${lt(e.stateCode||"")}</select></label>
+    <label>PAN (needed for bills above ₹2 lakh)<input id="cuPan" maxlength="10" autocapitalize="characters" value="${d(e.pan)}"></label></div>
+    <p class="hint">Only collect what you need. Customer data stays on this device (DPDP Act 2023).</p><div id="cuErr"></div>`,'<button class="btn pri" id="cuSave">Save</button>');r("#cuGstin",i).oninput=s=>{const o=p.validateGstin(s.target.value);o.ok&&(r("#cuState",i).value=o.stateCode,r("#cuPan",i).value||(r("#cuPan",i).value=o.pan))},r("#cuSave",i).onclick=async()=>{const s=l=>r(l,i).value.trim(),o=[],n={...e,id:e.id||U(),name:s("#cuName"),phone:s("#cuPhone"),gstin:s("#cuGstin").toUpperCase(),address:s("#cuAddr"),stateCode:s("#cuState"),pan:s("#cuPan").toUpperCase(),waConsent:r("#cuConsent",i).checked,createdAt:e.createdAt||Date.now(),creditLimitPaise:s("#cuLimit")?p.parsePaise(s("#cuLimit")):null};if(n.name||o.push("Enter a name."),n.phone){const l=p.validatePhone(n.phone);l?n.phone=l:o.push("Mobile number should be 10 digits starting with 6–9.")}if(n.gstin){const l=p.validateGstin(n.gstin);l.ok||o.push(l.error)}n.pan&&!p.validatePan(n.pan)&&o.push("PAN should look like ABCDE1234F."),n.phone&&a.customers.some(l=>l.id!==n.id&&!l.deleted&&l.phone===n.phone)&&o.push("Another customer has this number."),r("#cuErr",i).innerHTML=o.map(l=>`<div class="alert bad">${d(l)}</div>`).join(""),!o.length&&(await A.put("customers",n),a.customers=a.customers.filter(l=>l.id!==n.id).concat(n),i.close(),t?.(n))}}function Ct(){const e=la(),t=ee(a.cart.customerId),i=[];let s="cash",o=null;const n=R(S("pay"),'<div id="payBody"></div>','<div id="payFoot" class="row" style="width:100%"></div>',{wide:!0}),l=r("#payBody",n),c=r("#payFoot",n),u=()=>{const f=p.paymentState(e.grandTotal,i),k=p.checkoutIssues({bill:e,settings:a.settings,customer:t||{},payments:i});if(n.guard=null,o)return o.via==="edc"?I(o):o.via==="device"?P(o):o.via==="gateway"?C(o):T(o);l.innerHTML=`
+      <div class="due num">${f.due?v(f.due):f.change?`Change ${v(f.change)}`:"✓ Paid"}</div>
+      <p class="hint" style="text-align:center">${f.due?"Balance to collect":f.change?"Give back to customer":""} · Bill ${v(e.grandTotal)}</p>
+      ${i.length?`<div class="paylist num">${i.map((g,M)=>`<div><span>${d(oe(g.mode))}${g.verified?" ✓ verified":""}${g.utr?` · UTR ${d(g.utr)}`:""}${g.app?` · ${d(g.app)}`:g.ref?` · ${d(g.ref)}`:""}</span><span>${v(g.amountPaise)} <button class="btn sm bad" data-rm="${M}">✕</button></span></div>`).join("")}</div>`:""}
+      ${f.due?`<div class="paygrid">${["cash","upi","card","udhaar"].map(g=>`<button data-mode="${g}" class="${s===g?"on":""}"><span>${{cash:"💵",upi:"📱",card:"💳",udhaar:"📒"}[g]}</span>${d(oe(g))}</button>`).join("")}</div>
+      <label>Amount (₹)<input id="payAmt" type="number" inputmode="decimal" step="0.01" value="${p.plain(f.due)}"></label>
+      ${s==="cash"?`<div class="notes">${p.CASH_NOTES.filter(g=>g>=f.due||g>=1e4).map(g=>`<button data-note="${g}">₹${g/100}</button>`).join("")}</div>`:""}
+      ${(s==="upi"||s==="card")&&he()?`<p class="hint">📟 The amount goes to your PhonePe machine; the customer pays there by UPI QR or card, and the bill finishes by itself${a.edcInfo?.env==="uat"?" (PhonePe TEST mode — no real money)":""}.</p>`:""}
+      ${s==="card"&&!he()?`<label>Card slip / approval number (optional)<input id="payRef" maxlength="30"></label><p class="hint">Charge the card on your bank's card machine first, then record it here.</p>`:""}
+      ${s==="udhaar"?t?`<p class="hint">Will be added to ${d(t.name)}'s ${_().khata}. Current balance ${v(Y(t.id))}${t.creditLimitPaise?` · limit ${v(t.creditLimitPaise)}`:""}.</p>`:'<div class="alert warn">Select a customer first. <button class="btn sm" id="payPick">Choose customer</button></div>':""}
+      ${he()?"":s==="upi"&&nt()?`<p class="hint">📟 The customer pays on your payment device (soundbox / card machine) — no QR on this phone.${Ge()?" The app watches your Razorpay account and rings when the amount arrives.":""}</p>`:s==="upi"&&Ge()?`<p class="hint">🔔 Auto-confirm is on: the app will ring and finish the bill when the customer pays${a.gwInfo?.mode==="test"?" (Razorpay TEST mode — no real money)":""}.</p>`:s==="upi"&&!a.settings.upiVpa?'<div class="alert warn">Add your UPI ID in Settings to show a QR code.</div>':""}`:""}
+      ${k.blocking.map(g=>`<div class="alert bad">${d(de()?g.replace("udhaar (credit)","credit"):g)}</div>`).join("")}${k.warnings.map(g=>`<div class="alert warn">${d(g)}</div>`).join("")}`;const N=!f.due&&!k.blocking.length;c.innerHTML=f.due?`<button class="btn ghost" data-close>Back</button><span class="grow"></span>${i.length?"":`<button class="btn" id="payExact">Exact cash ${v(f.due)}</button>`}<button class="btn pri big" id="payAdd">${(s==="upi"||s==="card")&&he()?"📟 Send to PhonePe machine":s==="upi"?nt()?"Collect on payment device":"Show UPI QR":"Add "+d(oe(s))}</button>`:`<button class="btn ghost" id="payUndo">Change payment</button><span class="grow"></span><button class="btn ok big" id="payDone"${N?"":" disabled"}>Complete sale ✓</button>`,l.querySelectorAll("[data-mode]").forEach(g=>g.onclick=()=>{if(s=g.dataset.mode,s==="upi"||s==="card"&&he())return b(s,f.due);u()}),l.querySelectorAll("[data-rm]").forEach(g=>g.onclick=()=>{i.splice(Number(g.dataset.rm),1),u()}),l.querySelectorAll("[data-note]").forEach(g=>g.onclick=()=>{i.push({mode:"cash",amountPaise:Number(g.dataset.note)}),u()}),r("#payPick",l)?.addEventListener("click",()=>Tt(async g=>{n.close(),await pa(g),Q(),Ct()})),r("#payExact",c)?.addEventListener("click",()=>{i.push({mode:"cash",amountPaise:f.due}),u()}),r("#payUndo",c)?.addEventListener("click",()=>{i.length=0,u()}),r("#payDone",c)?.addEventListener("click",async()=>{r("#payDone",c).disabled=!0,n.close(),await ma(e,i,f.change)}),r("#payAdd",c)?.addEventListener("click",()=>{const g=p.parsePaise(r("#payAmt",l).value);if(!g)return w("Enter an amount");if(s!=="cash"&&g>f.due)return w("Only cash can be more than the balance (for change)");if(s==="udhaar"){if(!t)return w("Select a customer");if(t.creditLimitPaise&&Y(t.id)+g>t.creditLimitPaise)return w(`Over ${_().udhaar} limit of ${v(t.creditLimitPaise)}`)}if(s==="upi"||s==="card"&&he())return b(s,g);i.push({mode:s,amountPaise:g,ref:s==="card"&&r("#payRef",l)?.value.trim()||""}),u()})},b=(f,k)=>{if(!k)return w("Nothing left to collect");if(he())return it(),o={amountPaise:k,via:"edc"},u();if(f!=="upi")return u();const N=nt()?"device":Ge()?"gateway":"own";return N==="own"&&!a.settings.upiVpa?(u(),w("Add your UPI ID in Settings")):(it(),o={amountPaise:k,via:N},u())},h=f=>{n.guard=()=>J("Stop this payment?",`The ${v(f)} payment request will be cancelled. Only stop if the customer has NOT paid.`,"Stop payment",!0)},y=async(f,k,N={mode:"upi",amountPaise:f,utr:k.utr,ref:k.paymentId,gateway:"razorpay",verified:!0})=>{n.guard=null,jt(f),i.push(N),o=null;const g=p.paymentState(e.grandTotal,i),M=p.checkoutIssues({bill:e,settings:a.settings,customer:t||{},payments:i});w(`✓ ${v(f)} received`),!g.due&&!M.blocking.length?(n.close(),await ma(e,i,g.change,{showReceipt:!0})):u()},I=({amountPaise:f})=>{const k=a.edc;let N=null,g=!1,M=!1;const O=x=>{const G=r("#gwStatus",l);G&&(G.innerHTML=x)},z=x=>({mode:x.mode,amountPaise:f,utr:x.mode==="upi"&&/^\d{12}$/.test(x.reference)?x.reference:"",ref:x.reference+(x.last4?" ·"+x.last4:""),gateway:"phonepe",verified:!0,txn:N}),V=x=>(M=!0,g=!0,y(f,null,z(x)));h(f),l.innerHTML=`<div class="upi-box"><div class="upi-amt num">${v(f)}</div>
+      <p style="font-size:18px">📟 Sending <b>${v(f)}</b> to your PhonePe machine…</p><div id="gwStatus"></div></div>`,c.innerHTML='<button class="btn ghost" id="edcStop">Stop</button><span class="grow"></span>';const D=async()=>{if(!N)return"cancelled";const x=await k.cancel(N);if(x==="already_paid"){const G=await k.status(N,f).catch(()=>null);if(G?.state==="paid")return await V(G),"paid"}return x};r("#edcStop",c).onclick=async()=>{await n.guard()&&(g=!0,O('<p class="hint">Cancelling on the machine…</p>'),await D()!=="paid"&&(n.guard=null,o=null,u()))};const j=x=>{n.guard=null,g=!0,O(`<div class="alert warn">${d(x)}</div>`),c.innerHTML='<button class="btn ghost" id="edcBack">Back</button><span class="grow"></span><button class="btn pri" id="edcAgain">Send again</button>',r("#edcBack",c).onclick=()=>{o=null,u()},r("#edcAgain",c).onclick=()=>u()};(async()=>{try{({transactionId:N}=await k.startSale({amountPaise:f,orderId:`${a.settings.invoicePrefix}-${Date.now().toString(36)}`}))}catch(Z){return j(Z.message||"Could not reach the machine.")}if(g||!n.isConnected)return D();l.querySelector("p").innerHTML=`📟 <b>${v(f)}</b> sent to your PhonePe machine.`,O('<p class="gw-wait">⏳ Accept it on the machine — the customer pays by QR or card there. The app rings and opens the receipt when it is done.</p>');let x=0;const G=Date.now()+600*1e3;for(;!g&&n.isConnected&&Date.now()<G;){if(await new Promise(Z=>setTimeout(Z,3e3)),g)return;if(!n.isConnected)break;try{const Z=await k.status(N,f);if(x=0,Z.state==="paid")return V(Z);if(Z.state==="failed")return j(`Payment failed on the machine: ${Z.message}`);if(Z.state==="expired")return j("The machine did not pick up the request in time. Check it is switched on, online and in integrated mode, then send again.")}catch(Z){if(Z.kind==="keys")return j(Z.message);++x>=2&&O('<div class="alert warn">Connection problem — still checking with PhonePe…</div>')}}if(M)return;await D()!=="paid"&&n.isConnected&&!g&&j("No payment after 10 minutes — the request was cancelled.")})()},P=({amountPaise:f})=>{const k=Date.now(),N=Ge()?a.gw:null;let g=!1,M=!1;h(f),l.innerHTML=`<div class="upi-box"><div class="upi-amt num">${v(f)}</div>
+      <p style="font-size:18px">📟 Ask the customer to pay <b>${v(f)}</b> on your payment device.</p>
+      <div id="gwStatus">${N?'<p class="gw-wait">⏳ Watching your Razorpay account — the app will ring and open the receipt when it arrives.</p>':'<p class="hint">When your soundbox / card machine confirms the payment, tap “Payment received”.</p>'}</div></div>`,c.innerHTML=`<button class="btn ghost" id="dvBack">Stop</button><span class="grow"></span>${N||a.settings.upiVpa?'<button class="btn" id="dvPhone">Show QR on this phone</button>':""}<button class="btn ok big" id="dvOk">✓ ${d(S("received"))}</button>`;const O=async z=>{await n.guard()&&(g=!0,n.guard=null,o=z,u())};if(r("#dvBack",c).onclick=()=>O(null),r("#dvPhone",c)?.addEventListener("click",()=>O({amountPaise:f,via:N?"gateway":"own"})),r("#dvOk",c).onclick=async()=>{N&&!await J("Mark as received?",`The payment has not appeared in your Razorpay account yet. Only continue if your device clearly confirmed ${v(f)}.`,"Yes, received")||(g=!0,n.guard=null,i.push({mode:"upi",amountPaise:f,utr:"",ref:"device"}),o=null,u())},!N&&rt()){r("#gwStatus",l).innerHTML='<div id="alStatus"><p class="gw-wait">⏳ Watching your payment app alerts — the app will ring and open the receipt when it arrives.</p></div>';const z=_t(f,D=>{g=!0,m(f,D)},D=>$(D)),V=new MutationObserver(()=>{(g||!n.isConnected||!r("#dvOk",c))&&(z(),V.disconnect())});V.observe(document.body,{childList:!0,subtree:!0})}N&&(async()=>{let z=0;const V=k+1200*1e3;for(;!g&&n.isConnected&&Date.now()<V;){if(await new Promise(D=>setTimeout(D,3e3)),g||!n.isConnected)return;try{const D=await N.findRecent(f,k,ot());if(z=0,D.paid&&!g)return M=!0,g=!0,y(f,D)}catch(D){const j=r("#gwStatus",l);if(!j)return;if(D.kind==="keys"){j.innerHTML=`<div class="alert bad">${d(D.message)}</div>`;return}++z>=2&&(j.innerHTML='<div class="alert warn">Connection problem — still checking. You can also tap “Payment received” when your device confirms.</div>')}}})()},C=({amountPaise:f})=>{const k=a.gw,N=`${a.settings.invoicePrefix}-${Date.now().toString(36).toUpperCase()}`;let g=null,M=!1,O=!1;const z=x=>new Promise(G=>setTimeout(G,x)),V=()=>r("#gwStatus",l),D=x=>{V()&&(V().innerHTML=x)};l.innerHTML=`<div class="upi-box"><div class="upi-amt num">${v(f)}</div>
       <div class="qr gw-qr" id="gwQr"><p class="hint" style="padding:40px 0">Making a QR code…</p></div>
-      <p class="hint">Customer scans with any UPI app (GPay, PhonePe, Paytm, BHIM…).</p><div id="gwStatus"></div></div>`;
-    foot.innerHTML = `<button class="btn ghost" id="upiBack">Back</button><span class="grow"></span><button class="btn" id="gwOwn">Use my own UPI QR</button>`;
-    const stop = async () => { stopped = true; if (qr && !paid) await gw.close(qr.id); };
-    lockPayment(amountPaise);
-    $('#upiBack', foot).onclick = async () => { if (!await m.guard()) return; await stop(); upiView = null; draw(); };
-    $('#gwOwn', foot).onclick = async () => { if (!await m.guard()) return; await stop(); if (!S.settings.upiVpa) { upiView = null; draw(); return toast('Add your UPI ID in Settings'); } upiView = { amountPaise, via: 'own' }; draw(); };
-    (async () => {
-      try {
-        qr = await gw.createQr({ amountPaise, billRef, shopName: S.settings.shopName });
-        const img = await fetchQrImage(qr.imageUrl);
-        if (stopped || !m.isConnected) return gw.close(qr.id);
-        $('#gwQr', body).innerHTML = `<img src="${esc(img)}" alt="UPI payment QR code" style="display:block;width:100%;height:auto">`;
-        say('<p class="gw-wait">⏳ Waiting for payment… the app will ring when it arrives.</p>');
-      } catch (e) {
-        if (qr) gw.close(qr.id);
-        if (!stopped) say(`<div class="alert bad">${esc(e.kind === 'feature' ? 'QR Codes are not turned on for your Razorpay account yet — ask Razorpay support to enable “QR Codes”.' : e.message || 'Could not make the QR code.')}</div><p class="hint">You can use your own UPI QR instead.</p>`);
-        return;
-      }
-      let fails = 0;
-      while (!stopped && m.isConnected && Date.now() < qr.closeBy) {
-        await sleep(3000);
-        if (stopped || !m.isConnected) break;
-        try {
-          const r = await gw.check(qr.id, amountPaise, usedPaymentIds());
-          fails = 0;
-          if (r.paid) { paid = true; return acceptVerified(amountPaise, r); }
-          say('<p class="gw-wait">⏳ Waiting for payment… the app will ring when it arrives.</p>');
-        } catch (e) {
-          if (e.kind === 'keys') { say(`<div class="alert bad">${esc(e.message)} Check Settings → UPI auto-confirm.</div>`); stopped = true; break; }
-          if (++fails >= 2) say('<div class="alert warn">Connection problem — still checking. If the customer has paid, wait a moment.</div>');
-        }
-      }
-      if (!paid && qr && !stopped) {
-        gw.close(qr.id);
-        if (m.isConnected) {
-          m.guard = null;
-          say('<div class="alert warn">This QR code has expired.</div>');
-          foot.innerHTML = `<button class="btn ghost" id="upiBack2">Back</button><span class="grow"></span><button class="btn pri" id="gwAgain">New QR</button>`;
-          $('#upiBack2', foot).onclick = () => { upiView = null; draw(); };
-          $('#gwAgain', foot).onclick = () => draw();
-        }
-      }
-    })();
-  };
-  const drawUpi = ({ amountPaise }) => {
-    const ref = `${S.settings.invoicePrefix}-${Date.now().toString(36).toUpperCase()}`;
-    const uri = C.upiUri({ vpa: S.settings.upiVpa, payeeName: S.settings.upiName, amountPaise, note: `Bill ${S.settings.shopName}`.slice(0, 50),
-      ref, merchantCode: S.settings.merchantUpi ? (S.settings.mcc || '5411') : '', lockAmount: true });
-    lockPayment(amountPaise);
-    body.innerHTML = `<div class="upi-box"><div class="upi-amt num">${money(amountPaise)}</div>
-      <div class="qr">${qrSvg(uri, { label: 'UPI payment QR code' })}</div>
-      <p><b>${esc(S.settings.upiName)}</b><br><span class="hint">${esc(S.settings.upiVpa)}</span></p>
-      <p class="hint">Customer scans with any UPI app (GPay, PhonePe, Paytm, BHIM…). Check your bank/soundbox for the payment, then tap “${esc(t('received'))}”.</p>
-      <label style="text-align:left">UTR / reference number (optional, 12 digits)<input id="upiUtr" inputmode="numeric" maxlength="12"></label></div>`;
-    foot.innerHTML = `<button class="btn ghost" id="upiBack">Back</button><span class="grow"></span><button class="btn ok big" id="upiOk">✓ ${esc(t('received'))}</button>`;
-    const stopWatch = useAlerts() ? watchAlerts(amountPaise, hit => alertPaid(amountPaise, hit), st => alertState(st)) : () => {};
-    if (useAlerts()) $('.upi-box .hint:last-of-type', body).insertAdjacentHTML('afterend', '<div id="alStatus"><p class="gw-wait">⏳ Watching your payment app alerts — the app will ring and open the receipt when it arrives.</p></div>');
-    const offWatch = new MutationObserver(() => { if (!m.isConnected || !$('#upiOk', foot)) { stopWatch(); offWatch.disconnect(); } });
-    offWatch.observe(document.body, { childList: true, subtree: true });
-    $('#upiBack', foot).onclick = async () => { if (!await m.guard()) return; stopWatch(); upiView = null; draw(); };
-    $('#upiOk', foot).onclick = () => {
-      const utr = $('#upiUtr', body).value.trim();
-      if (utr && !C.validUtr(utr)) return toast('UTR is 12 digits');
-      stopWatch(); m.guard = null; payments.push({ mode: 'upi', amountPaise, utr, ref }); upiView = null; draw();
-    };
-  };
-  const alertPaid = (amountPaise, hit) => acceptVerified(amountPaise, null, { mode: 'upi', amountPaise, utr: '', ref: hit.id, app: hit.app, gateway: 'alerts', verified: true });
-  const alertState = st => {
-    const el = $('#alStatus', body); if (!el || !st) return;
-    if (!st.enabled) el.innerHTML = '<div class="alert warn">Notification access is off, so the app can\'t see payment alerts. Turn it on in Settings → UPI payments, or tap “Payment received” yourself.</div>';
-  };
-  draw();
-}
-async function completeSale(bill, payments, change, { showReceipt = false } = {}) {
-  if (blockedByLock()) return;
-  const s = S.settings, at = Date.now();
-  const cust = customerById(S.cart.customerId);
-  const n = C.nextDocNumber(S.counters, 'INV', Sync.prefix(s.invoicePrefix), at);
-  const allZero = bill.lines.every(l => !l.gstRate);
-  const sale = {
-    id: uid(), number: n.number, seq: n.seq, fy: n.fy, at, status: 'completed',
-    docType: s.regime === 'regular' && allZero ? 'BILL OF SUPPLY' : C.REGIMES[s.regime].doc,
-    regime: s.regime,
-    shop: { name: s.shopName, address: s.address, phone: s.phone, fssai: s.fssai, gstin: s.gstin, stateCode: s.stateCode, upiVpa: s.upiVpa, upiName: s.upiName, footer: s.footer },
-    customer: cust ? { id: cust.id, name: cust.name, phone: cust.phone, gstin: cust.gstin, address: cust.address, stateCode: cust.stateCode, pan: cust.pan } : null,
-    bill, payments, change
-  };
-  // Metal lines: cut the bars, keep offcuts, scrap short ends. Checked first, saved in the same transaction as the bill.
-  const metal = Metal.applySale(bill.lines);
-  if (!metal.ok) return toast(metal.error);
-  const writes = [{ store: 'sales', value: sale }, { store: 'kv', value: { key: 'counters', value: n.counters } }, ...metal.writes];
-  const changed = [];
-  for (const l of bill.lines) {
-    const pr = S.products.find(x => x.id === l.productId);
-    if (pr && !pr.metal) { const np = { ...pr, stock: Math.round((pr.stock - l.qty) * 1000) / 1000 }; writes.push({ store: 'products', value: np }); changed.push(np); }
-  }
-  const udhaar = payments.filter(p => p.mode === 'udhaar').reduce((a, p) => a + p.amountPaise, 0);
-  let kEntry;
-  if (udhaar && cust) { kEntry = { id: uid(), customerId: cust.id, at, amountPaise: udhaar, type: 'sale', ref: sale.number, saleId: sale.id }; writes.push({ store: 'khata', value: kEntry }); }
-  try { await db.writeAll(writes); } catch (e) { toast('Could not save the sale: ' + e.message); return; }
-  S.counters = n.counters; S.sales.unshift(sale); metal.commit(); changed.push(...(metal.products || []));
-  for (const np of changed) S.products = S.products.map(x => x.id === np.id ? np : x);
-  if (kEntry) S.khata.push(kEntry);
-  S.cart = newCart(); saveCart(); renderBill();
-  const low = changed.filter(p => p.stock <= (p.lowStock || 0));
-  if (low.length) toast(`Low stock: ${low.map(p => p.name).slice(0, 3).join(', ')}`);
-  showInvoice(sale, true, { expand: showReceipt });
-}
-
-/* ================= invoice / receipt ================= */
-/** Heat / batch numbers of the bars a metal line was cut from (for traceability on the bill). */
-const heatOf = l => [...new Set((Array.isArray(l?.metal?.cuts) ? l.metal.cuts : []).map(c => String(c?.heat || '').replace(/[^A-Za-z0-9/ -]/g, '').slice(0, 24)).filter(Boolean))].slice(0, 6).join(', ');
-function invoiceHtml(doc, paper = S.settings.paper || 'w80', kind = 'invoice') {
-  const isCn = kind === 'cn';
-  const sale = isCn ? S.sales.find(x => x.id === doc.invoiceId) : doc;
-  const b = isCn ? doc.totals : doc.bill, shop = sale.shop, cu = sale.customer, reg = sale.regime === 'regular' && sale.bill.chargesTax;
-  const sLbl = C.stateTaxLabel(shop.stateCode), inter = sale.bill.interState;
-  const lines = b.lines.map(l => `<tr><td colspan="4">${esc(l.name)}${reg && l.hsn ? ` <span class="small">HSN ${esc(l.hsn)}</span>` : ''}</td></tr>
-     <tr><td>${fmtQty(l.qty, l.unit)}</td><td class="r">${isCn ? '' : C.plain(l.pricePaise)}</td><td class="r">${reg ? l.gstRate + '%' : ''}</td><td class="r">${C.plain(l.total)}</td></tr>
-     ${!isCn && l.promoPaise ? `<tr><td colspan="3" class="small">Offer: ${esc(l.promoLabel)}</td><td class="r small">-${C.plain(l.promoPaise)}</td></tr>` : ''}
-     ${!isCn && heatOf(l) ? `<tr><td colspan="4" class="small">Heat no: ${esc(heatOf(l))}</td></tr>` : ''}`).join('');
-  const byRate = isCn ? Object.values(b.lines.reduce((a, l) => { const r = a[l.gstRate] ||= { rate: l.gstRate, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0 }; for (const k of ['taxable', 'cgst', 'sgst', 'igst', 'cess']) r[k] += l[k]; return a; }, {})) : b.byRate;
-  const taxTable = reg ? `<table><tr><th>GST%</th><th class="r">Taxable</th>${inter ? '<th class="r">IGST</th>' : `<th class="r">CGST</th><th class="r">${sLbl}</th>`}</tr>
-    ${byRate.map(r => `<tr><td>${r.rate}%</td><td class="r">${C.plain(r.taxable)}</td>${inter ? `<td class="r">${C.plain(r.igst)}</td>` : `<td class="r">${C.plain(r.cgst)}</td><td class="r">${C.plain(r.sgst)}</td>`}</tr>`).join('')}</table>` : '';
-  const udhaarBal = !isCn && cu?.id ? balanceOf(cu.id) : 0;
-  const upiQr = !isCn && udhaarBal > 0 && shop.upiVpa ? `<div class="c small">Scan to pay ${W().udhaar} ${money(udhaarBal)}</div><div class="qr">${qrSvg(C.upiUri({ vpa: shop.upiVpa, payeeName: shop.upiName, amountPaise: udhaarBal, note: `${W().Udhaar} ${shop.name}`.slice(0, 50) }))}</div>` : '';
-  return `<div class="invoice ${paper}">
-    ${doc.status === 'cancelled' ? '<div class="doc">*** CANCELLED ***</div>' : ''}
-    <h4>${esc(shop.name)}</h4>
-    <div class="c">${esc(shop.address)}${shop.phone ? `<br>Ph: ${esc(shop.phone)}` : ''}</div>
-    ${shop.gstin ? `<div class="c">GSTIN: <b>${esc(shop.gstin)}</b></div>` : ''}
-    <div class="c">State: ${esc(C.stateLabel(shop.stateCode))}</div>
-    ${shop.fssai ? `<div class="c">FSSAI Lic. No: ${esc(shop.fssai)}</div>` : ''}
-    <div class="doc">${isCn ? 'CREDIT NOTE' : esc(doc.docType)}</div>
-    <table><tr><td>${isCn ? 'Note' : 'Bill'} No: <b>${esc(doc.number)}</b></td><td class="r">${C.gstDate(doc.at)}</td></tr>
-    ${isCn ? `<tr><td colspan="2">Against invoice ${esc(sale.number)} dt ${C.gstDate(sale.at)}</td></tr>` : ''}</table>
-    ${cu ? `<div>To: <b>${esc(cu.name)}</b>${cu.gstin ? `<br>GSTIN: ${esc(cu.gstin)}` : ''}${cu.address ? `<br>${esc(cu.address)}` : ''}${cu.stateCode ? `<br>State: ${esc(C.stateLabel(cu.stateCode))}` : ''}${cu.pan && !cu.gstin && sale.bill.grandTotal > C.LIMITS.PAN_114B ? `<br>PAN: ${esc(cu.pan)}` : ''}</div>` : ''}
-    ${reg ? `<div>Place of supply: ${esc(C.stateLabel(sale.bill.placeOfSupply))}</div>` : ''}
-    <hr><table><tr><th>Qty</th><th class="r">Rate</th><th class="r">${reg ? 'GST' : ''}</th><th class="r">Amt</th></tr>${lines}</table><hr>
+      <p class="hint">Customer scans with any UPI app (GPay, PhonePe, Paytm, BHIM…).</p><div id="gwStatus"></div></div>`,c.innerHTML='<button class="btn ghost" id="upiBack">Back</button><span class="grow"></span><button class="btn" id="gwOwn">Use my own UPI QR</button>';const j=async()=>{M=!0,g&&!O&&await k.close(g.id)};h(f),r("#upiBack",c).onclick=async()=>{await n.guard()&&(await j(),o=null,u())},r("#gwOwn",c).onclick=async()=>{if(await n.guard()){if(await j(),!a.settings.upiVpa)return o=null,u(),w("Add your UPI ID in Settings");o={amountPaise:f,via:"own"},u()}},(async()=>{try{g=await k.createQr({amountPaise:f,billRef:N,shopName:a.settings.shopName});const G=await Fa(g.imageUrl);if(M||!n.isConnected)return k.close(g.id);r("#gwQr",l).innerHTML=`<img src="${d(G)}" alt="UPI payment QR code" style="display:block;width:100%;height:auto">`,D('<p class="gw-wait">⏳ Waiting for payment… the app will ring when it arrives.</p>')}catch(G){g&&k.close(g.id),M||D(`<div class="alert bad">${d(G.kind==="feature"?"QR Codes are not turned on for your Razorpay account yet — ask Razorpay support to enable “QR Codes”.":G.message||"Could not make the QR code.")}</div><p class="hint">You can use your own UPI QR instead.</p>`);return}let x=0;for(;!M&&n.isConnected&&Date.now()<g.closeBy&&(await z(3e3),!(M||!n.isConnected));)try{const G=await k.check(g.id,f,ot());if(x=0,G.paid)return O=!0,y(f,G);D('<p class="gw-wait">⏳ Waiting for payment… the app will ring when it arrives.</p>')}catch(G){if(G.kind==="keys"){D(`<div class="alert bad">${d(G.message)} Check Settings → UPI auto-confirm.</div>`),M=!0;break}++x>=2&&D('<div class="alert warn">Connection problem — still checking. If the customer has paid, wait a moment.</div>')}!O&&g&&!M&&(k.close(g.id),n.isConnected&&(n.guard=null,D('<div class="alert warn">This QR code has expired.</div>'),c.innerHTML='<button class="btn ghost" id="upiBack2">Back</button><span class="grow"></span><button class="btn pri" id="gwAgain">New QR</button>',r("#upiBack2",c).onclick=()=>{o=null,u()},r("#gwAgain",c).onclick=()=>u()))})()},T=({amountPaise:f})=>{const k=`${a.settings.invoicePrefix}-${Date.now().toString(36).toUpperCase()}`,N=p.upiUri({vpa:a.settings.upiVpa,payeeName:a.settings.upiName,amountPaise:f,note:`Bill ${a.settings.shopName}`.slice(0,50),ref:k,merchantCode:a.settings.merchantUpi?a.settings.mcc||"5411":"",lockAmount:!0});h(f),l.innerHTML=`<div class="upi-box"><div class="upi-amt num">${v(f)}</div>
+      <div class="qr">${Oe(N,{label:"UPI payment QR code"})}</div>
+      <p><b>${d(a.settings.upiName)}</b><br><span class="hint">${d(a.settings.upiVpa)}</span></p>
+      <p class="hint">Customer scans with any UPI app (GPay, PhonePe, Paytm, BHIM…). Check your bank/soundbox for the payment, then tap “${d(S("received"))}”.</p>
+      <label style="text-align:left">UTR / reference number (optional, 12 digits)<input id="upiUtr" inputmode="numeric" maxlength="12"></label></div>`,c.innerHTML=`<button class="btn ghost" id="upiBack">Back</button><span class="grow"></span><button class="btn ok big" id="upiOk">✓ ${d(S("received"))}</button>`;const g=rt()?_t(f,O=>m(f,O),O=>$(O)):()=>{};rt()&&r(".upi-box .hint:last-of-type",l).insertAdjacentHTML("afterend",'<div id="alStatus"><p class="gw-wait">⏳ Watching your payment app alerts — the app will ring and open the receipt when it arrives.</p></div>');const M=new MutationObserver(()=>{(!n.isConnected||!r("#upiOk",c))&&(g(),M.disconnect())});M.observe(document.body,{childList:!0,subtree:!0}),r("#upiBack",c).onclick=async()=>{await n.guard()&&(g(),o=null,u())},r("#upiOk",c).onclick=()=>{const O=r("#upiUtr",l).value.trim();if(O&&!p.validUtr(O))return w("UTR is 12 digits");g(),n.guard=null,i.push({mode:"upi",amountPaise:f,utr:O,ref:k}),o=null,u()}},m=(f,k)=>y(f,null,{mode:"upi",amountPaise:f,utr:"",ref:k.id,app:k.app,gateway:"alerts",verified:!0}),$=f=>{const k=r("#alStatus",l);!k||!f||f.enabled||(k.innerHTML=`<div class="alert warn">Notification access is off, so the app can't see payment alerts. Turn it on in Settings → UPI payments, or tap “Payment received” yourself.</div>`)};u()}async function ma(e,t,i,{showReceipt:s=!1}={}){if(ht())return;const o=a.settings,n=Date.now(),l=ee(a.cart.customerId),c=p.nextDocNumber(a.counters,"INV",H.prefix(o.invoicePrefix),n),u=e.lines.every(m=>!m.gstRate),b={id:U(),number:c.number,seq:c.seq,fy:c.fy,at:n,status:"completed",docType:o.regime==="regular"&&u?"BILL OF SUPPLY":p.REGIMES[o.regime].doc,regime:o.regime,shop:{name:o.shopName,address:o.address,phone:o.phone,fssai:o.fssai,gstin:o.gstin,stateCode:o.stateCode,upiVpa:o.upiVpa,upiName:o.upiName,footer:o.footer},customer:l?{id:l.id,name:l.name,phone:l.phone,gstin:l.gstin,address:l.address,stateCode:l.stateCode,pan:l.pan}:null,bill:e,payments:t,change:i},h=L.applySale(e.lines);if(!h.ok)return w(h.error);const y=[{store:"sales",value:b},{store:"kv",value:{key:"counters",value:c.counters}},...h.writes],I=[];for(const m of e.lines){const $=a.products.find(f=>f.id===m.productId);if($&&!$.metal){const f={...$,stock:Math.round(($.stock-m.qty)*1e3)/1e3};y.push({store:"products",value:f}),I.push(f)}}const P=t.filter(m=>m.mode==="udhaar").reduce((m,$)=>m+$.amountPaise,0);let C;P&&l&&(C={id:U(),customerId:l.id,at:n,amountPaise:P,type:"sale",ref:b.number,saleId:b.id},y.push({store:"khata",value:C}));try{await A.writeAll(y)}catch(m){w("Could not save the sale: "+m.message);return}a.counters=c.counters,a.sales.unshift(b),h.commit(),I.push(...h.products||[]);for(const m of I)a.products=a.products.map($=>$.id===m.id?m:$);C&&a.khata.push(C),a.cart=ce(),W(),Ee();const T=I.filter(m=>m.stock<=(m.lowStock||0));T.length&&w(`Low stock: ${T.map(m=>m.name).slice(0,3).join(", ")}`),Lt(b,!0,{expand:s})}const Fe=e=>[...new Set((Array.isArray(e?.metal?.cuts)?e.metal.cuts:[]).map(t=>String(t?.heat||"").replace(/[^A-Za-z0-9/ -]/g,"").slice(0,24)).filter(Boolean))].slice(0,6).join(", ");function Qe(e,t=a.settings.paper||"w80",i="invoice"){const s=i==="cn",o=s?a.sales.find(m=>m.id===e.invoiceId):e,n=s?e.totals:e.bill,l=o.shop,c=o.customer,u=o.regime==="regular"&&o.bill.chargesTax,b=p.stateTaxLabel(l.stateCode),h=o.bill.interState,y=n.lines.map(m=>`<tr><td colspan="4">${d(m.name)}${u&&m.hsn?` <span class="small">HSN ${d(m.hsn)}</span>`:""}</td></tr>
+     <tr><td>${ae(m.qty,m.unit)}</td><td class="r">${s?"":p.plain(m.pricePaise)}</td><td class="r">${u?m.gstRate+"%":""}</td><td class="r">${p.plain(m.total)}</td></tr>
+     ${!s&&m.promoPaise?`<tr><td colspan="3" class="small">Offer: ${d(m.promoLabel)}</td><td class="r small">-${p.plain(m.promoPaise)}</td></tr>`:""}
+     ${!s&&Fe(m)?`<tr><td colspan="4" class="small">Heat no: ${d(Fe(m))}</td></tr>`:""}`).join(""),I=s?Object.values(n.lines.reduce((m,$)=>{var k;const f=m[k=$.gstRate]||(m[k]={rate:$.gstRate,taxable:0,cgst:0,sgst:0,igst:0,cess:0});for(const N of["taxable","cgst","sgst","igst","cess"])f[N]+=$[N];return m},{})):n.byRate,P=u?`<table><tr><th>GST%</th><th class="r">Taxable</th>${h?'<th class="r">IGST</th>':`<th class="r">CGST</th><th class="r">${b}</th>`}</tr>
+    ${I.map(m=>`<tr><td>${m.rate}%</td><td class="r">${p.plain(m.taxable)}</td>${h?`<td class="r">${p.plain(m.igst)}</td>`:`<td class="r">${p.plain(m.cgst)}</td><td class="r">${p.plain(m.sgst)}</td>`}</tr>`).join("")}</table>`:"",C=!s&&c?.id?Y(c.id):0,T=!s&&C>0&&l.upiVpa?`<div class="c small">Scan to pay ${_().udhaar} ${v(C)}</div><div class="qr">${Oe(p.upiUri({vpa:l.upiVpa,payeeName:l.upiName,amountPaise:C,note:`${_().Udhaar} ${l.name}`.slice(0,50)}))}</div>`:"";return`<div class="invoice ${t}">
+    ${e.status==="cancelled"?'<div class="doc">*** CANCELLED ***</div>':""}
+    <h4>${d(l.name)}</h4>
+    <div class="c">${d(l.address)}${l.phone?`<br>Ph: ${d(l.phone)}`:""}</div>
+    ${l.gstin?`<div class="c">GSTIN: <b>${d(l.gstin)}</b></div>`:""}
+    <div class="c">State: ${d(p.stateLabel(l.stateCode))}</div>
+    ${l.fssai?`<div class="c">FSSAI Lic. No: ${d(l.fssai)}</div>`:""}
+    <div class="doc">${s?"CREDIT NOTE":d(e.docType)}</div>
+    <table><tr><td>${s?"Note":"Bill"} No: <b>${d(e.number)}</b></td><td class="r">${p.gstDate(e.at)}</td></tr>
+    ${s?`<tr><td colspan="2">Against invoice ${d(o.number)} dt ${p.gstDate(o.at)}</td></tr>`:""}</table>
+    ${c?`<div>To: <b>${d(c.name)}</b>${c.gstin?`<br>GSTIN: ${d(c.gstin)}`:""}${c.address?`<br>${d(c.address)}`:""}${c.stateCode?`<br>State: ${d(p.stateLabel(c.stateCode))}`:""}${c.pan&&!c.gstin&&o.bill.grandTotal>p.LIMITS.PAN_114B?`<br>PAN: ${d(c.pan)}`:""}</div>`:""}
+    ${u?`<div>Place of supply: ${d(p.stateLabel(o.bill.placeOfSupply))}</div>`:""}
+    <hr><table><tr><th>Qty</th><th class="r">Rate</th><th class="r">${u?"GST":""}</th><th class="r">Amt</th></tr>${y}</table><hr>
     <table>
-      ${!isCn && b.discount ? `<tr><td>Discount given</td><td class="r">${C.plain(b.discount)}</td></tr>` : ''}
-      ${reg ? `<tr><td>Taxable value</td><td class="r">${C.plain(b.taxable)}</td></tr>
-        ${inter ? `<tr><td>IGST</td><td class="r">${C.plain(b.igst)}</td></tr>` : `<tr><td>CGST</td><td class="r">${C.plain(b.cgst)}</td></tr><tr><td>${sLbl}</td><td class="r">${C.plain(b.sgst)}</td></tr>`}
-        ${b.cess ? `<tr><td>Cess</td><td class="r">${C.plain(b.cess)}</td></tr>` : ''}` : ''}
-      ${b.roundOff ? `<tr><td>Round off</td><td class="r">${C.plain(b.roundOff)}</td></tr>` : ''}
-      <tr class="tot"><td>${isCn ? 'CREDIT TOTAL' : 'TOTAL'}</td><td class="r">₹${C.plain(b.grandTotal)}</td></tr></table>
-    <div class="small">${C.amountInWords(b.grandTotal)}</div>
-    ${taxTable ? `<hr>${taxTable}` : ''}
-    ${reg ? '<div class="small">Tax payable on reverse charge: No</div>' : ''}
-    ${sale.regime === 'composition' ? `<div class="small"><b>${C.COMPOSITION_DECLARATION}</b></div>` : ''}
-    ${!isCn ? `<hr>${doc.payments.map(p => `<div>${esc(payName(p.mode))}${p.utr ? ` (UTR ${esc(p.utr)})` : p.mode === 'card' && p.ref ? ` (Ref ${esc(p.ref)})` : ''}: ₹${C.plain(p.amountPaise)}</div>`).join('')}${doc.change ? `<div>Change returned: ₹${C.plain(doc.change)}</div>` : ''}` : `<div>Refund: ${esc(doc.refundMode)}${doc.reason ? ` · ${esc(doc.reason)}` : ''}</div>`}
-    ${udhaarBal > 0 ? `<div><b>Total ${W().udhaar} due: ₹${C.plain(udhaarBal)}</b></div>` : ''}
-    ${upiQr}
-    <hr><div class="r small">For ${esc(shop.name)}<br><br>Authorised Signatory</div>
-    ${shop.footer ? `<div class="c">${esc(shop.footer)}</div>` : ''}
-  </div>`;
-}
-let cssCache;
-const appCss = async () => (cssCache ??= await fetch('style.css').then(r => r.text()).catch(() => ''));
-async function printDoc(html, name = 'Receipt') {
-  const printer = NATIVE && plugin('ReceiptPrinter');
-  if (printer) {
-    // Android WebView ignores window.print(); the native plugin opens Android's print screen
-    // (Bluetooth/thermal printers work through their print-service app, e.g. the printer maker's or RawBT).
-    const doc = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${await appCss()}</style><style>body{margin:0;background:#fff;overflow:visible}html{overflow:visible}</style></head><body><div id="printArea">${html}</div></body></html>`;
-    try { await printer.print({ html: doc, name, paper: S.settings.paper || 'w80' }); } catch (e) { toast('Print failed: ' + e.message); }
-    return;
-  }
-  $('#printArea').innerHTML = html;
-  setTimeout(() => {
-    // A normal browser shows its print screen here. Some embedded previews have no printing at all: say so instead of doing nothing.
-    let shown = false; const mark = () => { shown = true; };
-    addEventListener('beforeprint', mark, { once: true });
-    try { window.print(); } catch { /* handled below */ }
-    setTimeout(() => { removeEventListener('beforeprint', mark); if (!shown) toast('This window cannot print. Open the app in Chrome, or use the Android app.'); }, 900);
-  }, 50);
-}
-/** Receipt as simple rows — drawn on a canvas for the WhatsApp image (576 px = 80 mm thermal width). */
-function receiptRows(doc, kind = 'invoice') {
-  const isCn = kind === 'cn', sale = docSale(doc, kind), shop = sale.shop, cu = sale.customer;
-  const b = isCn ? doc.totals : doc.bill, reg = sale.regime === 'regular' && sale.bill.chargesTax, inter = sale.bill.interState;
-  const sLbl = C.stateTaxLabel(shop.stateCode), R = [], P = C.plain;
-  const k = C.cleanText, c = (text, o = {}) => R.push({ t: 'c', text: k(text), ...o }), lr = (l, r, o = {}) => R.push({ t: 'lr', l: k(l), r: k(r), ...o }), tx = (text, o = {}) => R.push({ t: 'x', text: k(text), ...o }), hr = () => R.push({ t: 'hr' });
-  if (doc.status === 'cancelled') c('*** CANCELLED ***', { bold: true });
-  c(shop.name, { bold: true, size: 1.35 });
-  c(shop.address); if (shop.phone) c('Ph: ' + shop.phone);
-  if (shop.gstin) c('GSTIN: ' + shop.gstin, { bold: true });
-  c('State: ' + C.stateLabel(shop.stateCode)); if (shop.fssai) c('FSSAI Lic. No: ' + shop.fssai);
-  R.push({ t: 'box', text: k(isCn ? 'CREDIT NOTE' : doc.docType) });
-  lr(`${isCn ? 'Note' : 'Bill'} No: ${doc.number}`, C.gstDate(doc.at), { bold: true });
-  if (isCn) tx(`Against invoice ${sale.number} dt ${C.gstDate(sale.at)}`);
-  if (cu) { tx('To: ' + cu.name, { bold: true }); if (cu.gstin) tx('GSTIN: ' + cu.gstin); if (cu.address) tx(cu.address); if (cu.stateCode) tx('State: ' + C.stateLabel(cu.stateCode)); }
-  if (reg) tx('Place of supply: ' + C.stateLabel(sale.bill.placeOfSupply));
-  hr(); lr('Item / Qty x Rate', 'Amount', { bold: true }); hr();
-  for (const l of b.lines) {
-    tx(l.name + (reg && l.hsn ? `  (HSN ${l.hsn})` : ''));
-    lr(`  ${fmtQty(l.qty, l.unit)}${isCn ? '' : ' x ' + P(l.pricePaise)}${reg ? `  GST ${l.gstRate}%` : ''}`, P(l.total));
-    if (!isCn && l.promoPaise) lr(`  Offer: ${l.promoLabel}`, '-' + P(l.promoPaise), { small: true });
-    if (!isCn && heatOf(l)) tx(`  Heat no: ${heatOf(l)}`, { small: true });
-  }
-  hr();
-  if (!isCn && b.discount) lr('Discount given', P(b.discount));
-  if (reg) {
-    lr('Taxable value', P(b.taxable));
-    if (inter) lr('IGST', P(b.igst)); else { lr('CGST', P(b.cgst)); lr(sLbl, P(b.sgst)); }
-    if (b.cess) lr('Cess', P(b.cess));
-  }
-  if (b.roundOff) lr('Round off', P(b.roundOff));
-  lr(isCn ? 'CREDIT TOTAL' : 'TOTAL', '₹' + P(b.grandTotal), { bold: true, size: 1.3 });
-  tx(C.amountInWords(b.grandTotal), { small: true });
-  if (reg && !isCn) { hr(); for (const r of b.byRate) lr(`GST ${r.rate}% on ${P(r.taxable)}`, inter ? `IGST ${P(r.igst)}` : `C ${P(r.cgst)} + S ${P(r.sgst)}`, { small: true }); tx('Tax payable on reverse charge: No', { small: true }); }
-  if (sale.regime === 'composition') tx(C.COMPOSITION_DECLARATION, { small: true, bold: true });
-  hr();
-  if (!isCn) { for (const p of doc.payments) lr(payName(p.mode) + (p.utr ? ` (UTR ${p.utr})` : p.mode === 'card' && p.ref ? ` (Ref ${p.ref})` : ''), '₹' + P(p.amountPaise)); if (doc.change) lr('Change returned', '₹' + P(doc.change)); }
-  else lr('Refund: ' + refundName(doc.refundMode), '₹' + P(b.grandTotal));
-  const bal = !isCn && cu?.id ? balanceOf(cu.id) : 0;
-  if (bal > 0) { lr(`Total ${W().udhaar} due`, '₹' + P(bal), { bold: true }); if (shop.upiVpa) { c('Scan to pay by UPI', { small: true }); R.push({ t: 'qr', text: C.upiUri({ vpa: shop.upiVpa, payeeName: shop.upiName, amountPaise: bal, note: `${W().Udhaar} ${shop.name}`.slice(0, 50) }) }); } }
-  hr(); R.push({ t: 'r', text: 'For ' + shop.name, small: true }); R.push({ t: 'r', text: 'Authorised Signatory', small: true, gap: 18 });
-  if (shop.footer) c(shop.footer);
-  return R;
-}
-async function receiptPng(doc, kind = 'invoice') {
-  const { encodeQr } = await import('./qr.mjs');
-  const W = 576, PAD = 22, F = 22, LH = 1.38, FONT = (sz, bold) => `${bold ? '700 ' : ''}${Math.round(F * sz)}px ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace`;
-  const rows = receiptRows(doc, kind);
-  const cv = document.createElement('canvas'), g = cv.getContext('2d');
-  const wrap = (text, font, max) => { g.font = font; const out = []; let line = ''; for (const word of String(text).split(' ')) { const tryL = line ? line + ' ' + word : word; if (g.measureText(tryL).width <= max || !line) line = tryL; else { out.push(line); line = word; } } if (line) out.push(line); return out; };
-  const ops = []; let y = PAD;
-  for (const r of rows) {
-    const sz = r.size || (r.small ? 0.82 : 1), font = FONT(sz, r.bold), lh = F * sz * LH;
-    if (r.gap) y += r.gap;
-    if (r.t === 'hr') { const yy = y + 8; ops.push(() => { g.setLineDash([6, 5]); g.beginPath(); g.moveTo(PAD, yy); g.lineTo(W - PAD, yy); g.stroke(); g.setLineDash([]); }); y += 18; continue; }
-    if (r.t === 'qr') { const q = encodeQr(r.text), cell = Math.floor(220 / (q.size + 8)), qs = cell * (q.size + 8), x0 = (W - qs) / 2, y0 = y; ops.push(() => { for (let yy = 0; yy < q.size; yy++) for (let xx = 0; xx < q.size; xx++) if (q.modules[yy][xx]) g.fillRect(x0 + (xx + 4) * cell, y0 + (yy + 4) * cell, cell, cell); }); y += qs + 6; continue; }
-    if (r.t === 'box') { const yy = y; ops.push(() => { g.strokeRect(PAD, yy + 2, W - 2 * PAD, lh + 6); g.font = FONT(1, true); g.textAlign = 'center'; g.fillText(r.text, W / 2, yy + lh); }); y += lh + 14; continue; }
-    if (r.t === 'lr') {
-      g.font = font; const rw = g.measureText(r.r).width;
-      const lines = wrap(r.l, font, W - 2 * PAD - rw - 16);
-      lines.forEach((ln, i) => { const yy = y + lh * (i + 1) - lh * 0.28; ops.push(() => { g.font = font; g.textAlign = 'left'; g.fillText(ln, PAD, yy); if (i === lines.length - 1) { g.textAlign = 'right'; g.fillText(r.r, W - PAD, yy); } }); });
-      y += lh * lines.length; continue;
-    }
-    const align = r.t === 'c' ? 'center' : r.t === 'r' ? 'right' : 'left', x = align === 'center' ? W / 2 : align === 'right' ? W - PAD : PAD;
-    for (const ln of wrap(r.text, font, W - 2 * PAD)) { const yy = y + lh - lh * 0.28; ops.push(() => { g.font = font; g.textAlign = align; g.fillText(ln, x, yy); }); y += lh; }
-  }
-  const scale = 1.5;
-  cv.width = W * scale; cv.height = Math.ceil((y + PAD) * scale);
-  g.scale(scale, scale); g.fillStyle = '#fff'; g.fillRect(0, 0, W, y + PAD); g.fillStyle = '#000'; g.strokeStyle = '#000'; g.lineWidth = 1.5; g.textBaseline = 'alphabetic';
-  for (const op of ops) op();
-  return new Promise((res, rej) => cv.toBlob(bl => bl ? res(bl) : rej(new Error('Could not create image')), 'image/png'));
-}
-function waText(sale) {
-  const b = sale.bill, cu = sale.customer;
-  const bal = cu?.id ? balanceOf(cu.id) : 0;
-  let txt = `*${sale.shop.name}*\n${sale.docType} ${sale.number}\n${C.displayDateTime(sale.at)}\n\n` +
-    b.lines.map(l => `${l.name} × ${fmtQty(l.qty, l.unit)} = ${money(l.total)}`).join('\n') +
-    `\n\n*Total: ${money(b.grandTotal)}*\nPaid: ${sale.payments.map(p => `${payName(p.mode)} ${money(p.amountPaise)}`).join(', ')}`;
-  if (bal > 0 && sale.shop.upiVpa) txt += `\n\n${W().Udhaar} due: ${money(bal)}\nPay by UPI: ${C.upiUri({ vpa: sale.shop.upiVpa, payeeName: sale.shop.upiName, amountPaise: bal, note: W().Udhaar })}`;
-  return txt + `\n\n${sale.shop.footer || 'Thank you!'}`;
-}
-function cnText(cn) {
-  const sale = S.sales.find(x => x.id === cn.invoiceId);
-  return `*${sale.shop.name}*\nCredit note ${cn.number}\nAgainst bill ${sale.number}\n${C.displayDateTime(cn.at)}\n\n` +
-    cn.totals.lines.map(l => `${l.name} × ${fmtQty(l.qty, l.unit)} = ${money(l.total)}`).join('\n') +
-    `\n\n*Refund: ${money(cn.totals.grandTotal)}* (${refundName(cn.refundMode)})`;
-}
-function waLink(phone, text) { const ph = C.validatePhone(phone); return `https://wa.me/${ph ? '91' + ph : ''}?text=${encodeURIComponent(C.cleanText(text))}`; }
-const docSale = (doc, kind) => (kind === 'cn' ? S.sales.find(x => x.id === doc.invoiceId) : doc);
+      ${!s&&n.discount?`<tr><td>Discount given</td><td class="r">${p.plain(n.discount)}</td></tr>`:""}
+      ${u?`<tr><td>Taxable value</td><td class="r">${p.plain(n.taxable)}</td></tr>
+        ${h?`<tr><td>IGST</td><td class="r">${p.plain(n.igst)}</td></tr>`:`<tr><td>CGST</td><td class="r">${p.plain(n.cgst)}</td></tr><tr><td>${b}</td><td class="r">${p.plain(n.sgst)}</td></tr>`}
+        ${n.cess?`<tr><td>Cess</td><td class="r">${p.plain(n.cess)}</td></tr>`:""}`:""}
+      ${n.roundOff?`<tr><td>Round off</td><td class="r">${p.plain(n.roundOff)}</td></tr>`:""}
+      <tr class="tot"><td>${s?"CREDIT TOTAL":"TOTAL"}</td><td class="r">₹${p.plain(n.grandTotal)}</td></tr></table>
+    <div class="small">${p.amountInWords(n.grandTotal)}</div>
+    ${P?`<hr>${P}`:""}
+    ${u?'<div class="small">Tax payable on reverse charge: No</div>':""}
+    ${o.regime==="composition"?`<div class="small"><b>${p.COMPOSITION_DECLARATION}</b></div>`:""}
+    ${s?`<div>Refund: ${d(e.refundMode)}${e.reason?` · ${d(e.reason)}`:""}</div>`:`<hr>${e.payments.map(m=>`<div>${d(at(m.mode))}${m.utr?` (UTR ${d(m.utr)})`:m.mode==="card"&&m.ref?` (Ref ${d(m.ref)})`:""}: ₹${p.plain(m.amountPaise)}</div>`).join("")}${e.change?`<div>Change returned: ₹${p.plain(e.change)}</div>`:""}`}
+    ${C>0?`<div><b>Total ${_().udhaar} due: ₹${p.plain(C)}</b></div>`:""}
+    ${T}
+    <hr><div class="r small">For ${d(l.name)}<br><br>Authorised Signatory</div>
+    ${l.footer?`<div class="c">${d(l.footer)}</div>`:""}
+  </div>`}let ks;const Ss=async()=>ks??(ks=await fetch("style.css").then(e=>e.text()).catch(()=>""));async function At(e,t="Receipt"){const i=q&&F("ReceiptPrinter");if(i){const s=`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${await Ss()}</style><style>body{margin:0;background:#fff;overflow:visible}html{overflow:visible}</style></head><body><div id="printArea">${e}</div></body></html>`;try{await i.print({html:s,name:t,paper:a.settings.paper||"w80"})}catch(o){w("Print failed: "+o.message)}return}r("#printArea").innerHTML=e,setTimeout(()=>{let s=!1;const o=()=>{s=!0};addEventListener("beforeprint",o,{once:!0});try{window.print()}catch{}setTimeout(()=>{removeEventListener("beforeprint",o),s||w("This window cannot print. Open the app in Chrome, or use the Android app.")},900)},50)}function Ts(e,t="invoice"){const i=t==="cn",s=Te(e,t),o=s.shop,n=s.customer,l=i?e.totals:e.bill,c=s.regime==="regular"&&s.bill.chargesTax,u=s.bill.interState,b=p.stateTaxLabel(o.stateCode),h=[],y=p.plain,I=p.cleanText,P=(f,k={})=>h.push({t:"c",text:I(f),...k}),C=(f,k,N={})=>h.push({t:"lr",l:I(f),r:I(k),...N}),T=(f,k={})=>h.push({t:"x",text:I(f),...k}),m=()=>h.push({t:"hr"});e.status==="cancelled"&&P("*** CANCELLED ***",{bold:!0}),P(o.name,{bold:!0,size:1.35}),P(o.address),o.phone&&P("Ph: "+o.phone),o.gstin&&P("GSTIN: "+o.gstin,{bold:!0}),P("State: "+p.stateLabel(o.stateCode)),o.fssai&&P("FSSAI Lic. No: "+o.fssai),h.push({t:"box",text:I(i?"CREDIT NOTE":e.docType)}),C(`${i?"Note":"Bill"} No: ${e.number}`,p.gstDate(e.at),{bold:!0}),i&&T(`Against invoice ${s.number} dt ${p.gstDate(s.at)}`),n&&(T("To: "+n.name,{bold:!0}),n.gstin&&T("GSTIN: "+n.gstin),n.address&&T(n.address),n.stateCode&&T("State: "+p.stateLabel(n.stateCode))),c&&T("Place of supply: "+p.stateLabel(s.bill.placeOfSupply)),m(),C("Item / Qty x Rate","Amount",{bold:!0}),m();for(const f of l.lines)T(f.name+(c&&f.hsn?`  (HSN ${f.hsn})`:"")),C(`  ${ae(f.qty,f.unit)}${i?"":" x "+y(f.pricePaise)}${c?`  GST ${f.gstRate}%`:""}`,y(f.total)),!i&&f.promoPaise&&C(`  Offer: ${f.promoLabel}`,"-"+y(f.promoPaise),{small:!0}),!i&&Fe(f)&&T(`  Heat no: ${Fe(f)}`,{small:!0});if(m(),!i&&l.discount&&C("Discount given",y(l.discount)),c&&(C("Taxable value",y(l.taxable)),u?C("IGST",y(l.igst)):(C("CGST",y(l.cgst)),C(b,y(l.sgst))),l.cess&&C("Cess",y(l.cess))),l.roundOff&&C("Round off",y(l.roundOff)),C(i?"CREDIT TOTAL":"TOTAL","₹"+y(l.grandTotal),{bold:!0,size:1.3}),T(p.amountInWords(l.grandTotal),{small:!0}),c&&!i){m();for(const f of l.byRate)C(`GST ${f.rate}% on ${y(f.taxable)}`,u?`IGST ${y(f.igst)}`:`C ${y(f.cgst)} + S ${y(f.sgst)}`,{small:!0});T("Tax payable on reverse charge: No",{small:!0})}if(s.regime==="composition"&&T(p.COMPOSITION_DECLARATION,{small:!0,bold:!0}),m(),i)C("Refund: "+st(e.refundMode),"₹"+y(l.grandTotal));else{for(const f of e.payments)C(at(f.mode)+(f.utr?` (UTR ${f.utr})`:f.mode==="card"&&f.ref?` (Ref ${f.ref})`:""),"₹"+y(f.amountPaise));e.change&&C("Change returned","₹"+y(e.change))}const $=!i&&n?.id?Y(n.id):0;return $>0&&(C(`Total ${_().udhaar} due`,"₹"+y($),{bold:!0}),o.upiVpa&&(P("Scan to pay by UPI",{small:!0}),h.push({t:"qr",text:p.upiUri({vpa:o.upiVpa,payeeName:o.upiName,amountPaise:$,note:`${_().Udhaar} ${o.name}`.slice(0,50)})}))),m(),h.push({t:"r",text:"For "+o.name,small:!0}),h.push({t:"r",text:"Authorised Signatory",small:!0,gap:18}),o.footer&&P(o.footer),h}async function Ps(e,t="invoice"){const{encodeQr:i}=await import("./qr.mjs"),s=576,o=22,n=22,l=1.38,c=(T,m)=>`${m?"700 ":""}${Math.round(n*T)}px ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace`,u=Ts(e,t),b=document.createElement("canvas"),h=b.getContext("2d"),y=(T,m,$)=>{h.font=m;const f=[];let k="";for(const N of String(T).split(" ")){const g=k?k+" "+N:N;h.measureText(g).width<=$||!k?k=g:(f.push(k),k=N)}return k&&f.push(k),f},I=[];let P=o;for(const T of u){const m=T.size||(T.small?.82:1),$=c(m,T.bold),f=n*m*l;if(T.gap&&(P+=T.gap),T.t==="hr"){const g=P+8;I.push(()=>{h.setLineDash([6,5]),h.beginPath(),h.moveTo(o,g),h.lineTo(s-o,g),h.stroke(),h.setLineDash([])}),P+=18;continue}if(T.t==="qr"){const g=i(T.text),M=Math.floor(220/(g.size+8)),O=M*(g.size+8),z=(s-O)/2,V=P;I.push(()=>{for(let D=0;D<g.size;D++)for(let j=0;j<g.size;j++)g.modules[D][j]&&h.fillRect(z+(j+4)*M,V+(D+4)*M,M,M)}),P+=O+6;continue}if(T.t==="box"){const g=P;I.push(()=>{h.strokeRect(o,g+2,s-2*o,f+6),h.font=c(1,!0),h.textAlign="center",h.fillText(T.text,s/2,g+f)}),P+=f+14;continue}if(T.t==="lr"){h.font=$;const g=h.measureText(T.r).width,M=y(T.l,$,s-2*o-g-16);M.forEach((O,z)=>{const V=P+f*(z+1)-f*.28;I.push(()=>{h.font=$,h.textAlign="left",h.fillText(O,o,V),z===M.length-1&&(h.textAlign="right",h.fillText(T.r,s-o,V))})}),P+=f*M.length;continue}const k=T.t==="c"?"center":T.t==="r"?"right":"left",N=k==="center"?s/2:k==="right"?s-o:o;for(const g of y(T.text,$,s-2*o)){const M=P+f-f*.28;I.push(()=>{h.font=$,h.textAlign=k,h.fillText(g,N,M)}),P+=f}}const C=1.5;b.width=s*C,b.height=Math.ceil((P+o)*C),h.scale(C,C),h.fillStyle="#fff",h.fillRect(0,0,s,P+o),h.fillStyle="#000",h.strokeStyle="#000",h.lineWidth=1.5,h.textBaseline="alphabetic";for(const T of I)T();return new Promise((T,m)=>b.toBlob($=>$?T($):m(new Error("Could not create image")),"image/png"))}function ha(e){const t=e.bill,i=e.customer,s=i?.id?Y(i.id):0;let o=`*${e.shop.name}*
+${e.docType} ${e.number}
+${p.displayDateTime(e.at)}
 
-/** WhatsApp a receipt: text straight to the customer's chat, or the receipt as an image via the share menu. */
-function whatsappReceipt(doc, kind = 'invoice') {
-  const sale = docSale(doc, kind);
-  const cust = sale?.customer?.id ? customerById(sale.customer.id) : null;
-  const needsConsent = cust && !cust.deleted && !cust.waConsent;
-  const m = modal(`${t('whatsapp')} — ${doc.number}`, `
-    <label>Customer's WhatsApp number<input id="waPh" type="tel" inputmode="numeric" maxlength="14" placeholder="98765 43210" value="${esc(cust && !cust.deleted ? cust.phone || '' : '')}"></label>
-    ${needsConsent ? `<label class="row" style="color:var(--ink)"><input type="checkbox" id="waOk" style="width:auto;min-height:auto"> ${esc(cust.name)} agrees to get bills on WhatsApp</label>` : ''}
-    <p class="hint"><b>Send bill</b> opens WhatsApp with this number and the bill written out (leave the number empty to pick a contact).<br><b>Share receipt image</b> sends a picture of the printed receipt — choose WhatsApp, then the contact.</p>`,
-    `<button class="btn" id="waImg">🖼 Share receipt image</button><span class="grow"></span><button class="btn ok big" id="waTxt">Send bill on WhatsApp</button>`);
-  const consentOk = async () => {
-    if (!needsConsent) return true;
-    if (!$('#waOk', m).checked) { toast('Ask the customer first, then tick the box'); return false; }
-    const rec = { ...cust, waConsent: true }; await db.put('customers', rec); S.customers = S.customers.map(x => x.id === rec.id ? rec : x);
-    return true;
-  };
-  const text = () => (kind === 'cn' ? cnText(doc) : waText(doc));
-  $('#waTxt', m).onclick = async () => {
-    const raw = $('#waPh', m).value.trim();
-    const ph = raw ? C.validatePhone(raw) : '';
-    if (raw && !ph) return toast('Enter a 10-digit mobile number');
-    if (!await consentOk()) return;
-    m.close(); openExternal(waLink(ph, text()));
-  };
-  $('#waImg', m).onclick = async () => {
-    if (!await consentOk()) return;
-    const btn = $('#waImg', m); btn.disabled = true; btn.textContent = 'Making image…';
-    try {
-      await shareReceiptImage(doc, kind, 'Image saved — attach it in WhatsApp');
-      m.close();
-    } catch (e) { if (!/cancel|abort/i.test(e.message)) toast('Could not share image: ' + e.message); btn.disabled = false; btn.textContent = '🖼 Share receipt image'; }
-  };
-}
+`+t.lines.map(n=>`${n.name} × ${ae(n.qty,n.unit)} = ${v(n.total)}`).join(`
+`)+`
 
-/** Shares the receipt as a picture through the phone's share menu (WhatsApp, Gmail, …); on a PC it saves the picture. */
-async function shareReceiptImage(doc, kind, savedHint) {
-  const sale = docSale(doc, kind), png = await receiptPng(doc, kind);
-  const name = `${doc.number.replace(/\//g, '-')}.png`, caption = `${sale.shop.name} — ${doc.number}`;
-  if (NATIVE) return nativeShareFile(name, await blobToBase64(png), { base64: true, text: caption });
-  const file = new File([png], name, { type: 'image/png' });
-  if (navigator.canShare?.({ files: [file] })) return navigator.share({ files: [file], text: caption });
-  const a = document.createElement('a'); a.href = URL.createObjectURL(png); a.download = name; a.click(); toast(savedHint);
-}
-const validEmail = v => /^[^\s@<>"',;]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(v) && v.length <= 120;
-/** Email a bill: opens Gmail (or the phone's mail app) with the bill written out, or shares the receipt picture to attach. */
-function emailReceipt(doc, kind = 'invoice') {
-  const sale = docSale(doc, kind);
-  const m = modal(`Email — ${doc.number}`, `
+*Total: ${v(t.grandTotal)}*
+Paid: ${e.payments.map(n=>`${at(n.mode)} ${v(n.amountPaise)}`).join(", ")}`;return s>0&&e.shop.upiVpa&&(o+=`
+
+${_().Udhaar} due: ${v(s)}
+Pay by UPI: ${p.upiUri({vpa:e.shop.upiVpa,payeeName:e.shop.upiName,amountPaise:s,note:_().Udhaar})}`),o+`
+
+${e.shop.footer||"Thank you!"}`}function ba(e){const t=a.sales.find(i=>i.id===e.invoiceId);return`*${t.shop.name}*
+Credit note ${e.number}
+Against bill ${t.number}
+${p.displayDateTime(e.at)}
+
+`+e.totals.lines.map(i=>`${i.name} × ${ae(i.qty,i.unit)} = ${v(i.total)}`).join(`
+`)+`
+
+*Refund: ${v(e.totals.grandTotal)}* (${st(e.refundMode)})`}function fa(e,t){const i=p.validatePhone(e);return`https://wa.me/${i?"91"+i:""}?text=${encodeURIComponent(p.cleanText(t))}`}const Te=(e,t)=>t==="cn"?a.sales.find(i=>i.id===e.invoiceId):e;function It(e,t="invoice"){const i=Te(e,t),s=i?.customer?.id?ee(i.customer.id):null,o=s&&!s.deleted&&!s.waConsent,n=R(`${S("whatsapp")} — ${e.number}`,`
+    <label>Customer's WhatsApp number<input id="waPh" type="tel" inputmode="numeric" maxlength="14" placeholder="98765 43210" value="${d(s&&!s.deleted&&s.phone||"")}"></label>
+    ${o?`<label class="row" style="color:var(--ink)"><input type="checkbox" id="waOk" style="width:auto;min-height:auto"> ${d(s.name)} agrees to get bills on WhatsApp</label>`:""}
+    <p class="hint"><b>Send bill</b> opens WhatsApp with this number and the bill written out (leave the number empty to pick a contact).<br><b>Share receipt image</b> sends a picture of the printed receipt — choose WhatsApp, then the contact.</p>`,'<button class="btn" id="waImg">🖼 Share receipt image</button><span class="grow"></span><button class="btn ok big" id="waTxt">Send bill on WhatsApp</button>'),l=async()=>{if(!o)return!0;if(!r("#waOk",n).checked)return w("Ask the customer first, then tick the box"),!1;const u={...s,waConsent:!0};return await A.put("customers",u),a.customers=a.customers.map(b=>b.id===u.id?u:b),!0},c=()=>t==="cn"?ba(e):ha(e);r("#waTxt",n).onclick=async()=>{const u=r("#waPh",n).value.trim(),b=u?p.validatePhone(u):"";if(u&&!b)return w("Enter a 10-digit mobile number");await l()&&(n.close(),Ie(fa(b,c())))},r("#waImg",n).onclick=async()=>{if(!await l())return;const u=r("#waImg",n);u.disabled=!0,u.textContent="Making image…";try{await va(e,t,"Image saved — attach it in WhatsApp"),n.close()}catch(b){/cancel|abort/i.test(b.message)||w("Could not share image: "+b.message),u.disabled=!1,u.textContent="🖼 Share receipt image"}}}async function va(e,t,i){const s=Te(e,t),o=await Ps(e,t),n=`${e.number.replace(/\//g,"-")}.png`,l=`${s.shop.name} — ${e.number}`;if(q)return Ft(n,await za(o),{base64:!0,text:l});const c=new File([o],n,{type:"image/png"});if(navigator.canShare?.({files:[c]}))return navigator.share({files:[c],text:l});const u=document.createElement("a");u.href=URL.createObjectURL(o),u.download=n,u.click(),w(i)}const Cs=e=>/^[^\s@<>"',;]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(e)&&e.length<=120;function ga(e,t="invoice"){const i=Te(e,t),s=R(`Email — ${e.number}`,`
     <label>Customer's email address<input id="emTo" type="email" inputmode="email" autocomplete="off" maxlength="120" placeholder="name@example.com"></label>
-    <p class="hint"><b>Write email</b> opens ${NATIVE ? 'your mail app (Gmail)' : IOS ? 'your Mail app' : 'Gmail'} with the address and the bill written out — you press Send there (leave the address empty to choose it there).<br><b>Send receipt picture</b> ${NATIVE ? 'opens the share menu — choose Gmail and the picture is attached.' : 'saves the picture so you can attach it.'}</p>`,
-    `<button class="btn" id="emImg">🖼 Send receipt picture</button><span class="grow"></span><button class="btn pri big" id="emGo">✉ Write email</button>`);
-  $('#emGo', m).onclick = () => {
-    const to = $('#emTo', m).value.trim();
-    if (to && !validEmail(to)) return toast('Check the email address');
-    const subject = `${kind === 'cn' ? 'Credit note' : sale.docType} ${doc.number} — ${sale.shop.name}`;
-    const body = C.cleanText(kind === 'cn' ? cnText(doc) : waText(doc)).replace(/\*/g, '').slice(0, 1500);
-    m.close();
-    if (IOS) { location.href = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`; return; }
-    if (NATIVE) return openExternal(`mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`);
-    openExternal(`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(to)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`);
-  };
-  $('#emImg', m).onclick = async () => {
-    const btn = $('#emImg', m); btn.disabled = true; btn.textContent = 'Making picture…';
-    try { await shareReceiptImage(doc, kind, 'Picture saved — attach it to your email'); m.close(); }
-    catch (e) { if (!/cancel|abort/i.test(e.message)) toast('Could not share picture: ' + e.message); btn.disabled = false; btn.textContent = '🖼 Send receipt picture'; }
-  };
-}
-
-/* ---------- receipt rows (used by the Receipts panel and each customer's page) ---------- */
-function receiptRow(doc, kind) {
-  const sale = docSale(doc, kind);
-  const who = sale?.customer?.name || t('walkin');
-  const left = kind === 'cn'
-    ? `<div class="t1">${esc(doc.number)} <span class="tag">Credit note</span></div><div class="t2">${C.displayDateTime(doc.at)} · ${esc(who)} · ${esc(refundName(doc.refundMode))}</div>`
-    : `<div class="t1">${esc(doc.number)} ${doc.status === 'cancelled' ? '<span class="tag low">Cancelled</span>' : ''}</div><div class="t2">${C.displayDateTime(doc.at)} · ${esc(who)} · ${doc.payments.map(p => MODE_LABEL(p.mode)).join('+')}</div>`;
-  const amt = kind === 'cn' ? `−${money(doc.totals.grandTotal)}` : money(doc.bill.grandTotal);
-  return `<div class="li rrow"><button class="grow rview" data-view="${kind}:${doc.id}">${left}</button>
-    <b class="num">${amt}</b>
-    <button class="btn sm wa" data-wa="${kind}:${doc.id}" aria-label="WhatsApp ${esc(doc.number)}">WhatsApp</button></div>`;
-}
-function findDoc(key) {
-  const [kind, id] = key.split(':');
-  return { kind, doc: kind === 'cn' ? S.creditNotes.find(x => x.id === id) : S.sales.find(x => x.id === id) };
-}
-function wireReceiptRows(root, before = () => {}) {
-  root.querySelectorAll('[data-view]').forEach(b => b.onclick = () => { const { kind, doc } = findDoc(b.dataset.view); before(); kind === 'cn' ? showCreditNote(doc) : showInvoice(doc); });
-  root.querySelectorAll('[data-wa]').forEach(b => b.onclick = () => { const { kind, doc } = findDoc(b.dataset.wa); whatsappReceipt(doc, kind); });
-}
-function showCreditNote(c) {
-  const m = modal(c.number, `<div style="background:#f0f0f0;padding:10px;border-radius:10px;overflow:auto">${invoiceHtml(c, undefined, 'cn')}</div>`,
-    `<span class="grow"></span><button class="btn ok" id="cnWa">${esc(t('whatsapp'))}</button><button class="btn" id="cnMail">✉ Email</button><button class="btn" id="cnPrint">🖨 ${esc(t('print'))}</button>`, { wide: true });
-  $('#cnPrint', m).onclick = () => printDoc(invoiceHtml(c, undefined, 'cn'), c.number);
-  $('#cnWa', m).onclick = () => whatsappReceipt(c, 'cn');
-  $('#cnMail', m).onclick = () => emailReceipt(c, 'cn');
-}
-function renderReceipts() {
-  const p = $('#page-receipts');
-  S.rq ??= ''; S.rr ??= 'today';
-  const today = C.istDate();
-  const since = { today, '7': C.istDate(Date.now() - 6 * 864e5), '30': C.istDate(Date.now() - 29 * 864e5), all: '0000-00-00' }[S.rr];
-  const q = S.rq.trim().toLowerCase(), qd = q.replace(/\D/g, '');
-  const match = (doc, kind) => {
-    if (C.istDate(doc.at) < since) return false;
-    if (!q) return true;
-    const s = docSale(doc, kind), cu = s?.customer || {};
-    return doc.number.toLowerCase().includes(q) || (cu.name || '').toLowerCase().includes(q) || (qd.length >= 4 && (cu.phone || '').includes(qd));
-  };
-  const rows = [...S.sales.filter(s => match(s, 'invoice')).map(d => ({ d, k: 'invoice' })), ...S.creditNotes.filter(c => match(c, 'cn')).map(d => ({ d, k: 'cn' }))]
-    .sort((a, b) => b.d.at - a.d.at);
-  const total = rows.filter(r => r.k === 'invoice' && r.d.status !== 'cancelled').reduce((a, r) => a + r.d.bill.grandTotal, 0);
-  p.innerHTML = `<div class="toolbar"><input id="rcq" type="search" placeholder="Bill number, customer name or phone" value="${esc(S.rq)}"></div>
-    <div class="toolbar">${[['today', t('today')], ['7', '7 days'], ['30', '30 days'], ['all', 'All']].map(([k, l]) => `<button class="btn sm${S.rr === k ? ' pri' : ''}" data-rr="${k}">${esc(l)}</button>`).join('')}
-      <span class="hint grow" style="text-align:right">${rows.length} receipts · ${money(total)}</span></div>
-    <div class="list" id="rcList">${rows.slice(0, 300).map(r => receiptRow(r.d, r.k)).join('') || '<div class="empty">No receipts found.</div>'}</div>
-    ${rows.length > 300 ? '<p class="hint">Showing the latest 300 — search to find older receipts.</p>' : ''}`;
-  $('#rcq').oninput = e => { S.rq = e.target.value; renderReceipts(); const i = $('#rcq'); i.focus(); i.setSelectionRange(99, 99); };
-  p.querySelectorAll('[data-rr]').forEach(b => b.onclick = () => { S.rr = b.dataset.rr; renderReceipts(); });
-  wireReceiptRows(p);
-}
-function showInvoice(sale, fresh = false, { expand = false } = {}) {
-  const cns = S.creditNotes.filter(c => c.invoiceId === sale.id);
-  const hero = fresh ? `<div class="done-hero"><div class="done-tick">✓</div><b class="num">${money(sale.bill.grandTotal)}</b>
-      <span>${sale.payments.map(p => esc(MODE_LABEL(p.mode))).join(' + ')}${sale.change ? ` · ${esc('Change')} ${money(sale.change)}` : ''}</span><small>${esc(sale.number)}${sale.customer ? ' · ' + esc(sale.customer.name) : ''}</small></div>
-      <details class="preview"${expand ? ' open' : ''}><summary>Show receipt</summary>` : '';
-  const m = modal(fresh ? 'Sale complete' : sale.number, `${hero}<div style="background:#f0f0f0;padding:10px;border-radius:10px;overflow:auto">${invoiceHtml(sale)}</div>${fresh ? '</details>' : ''}
-    ${cns.length ? `<h3>Credit notes</h3>${cns.map(c => `<button class="li" data-cn="${c.id}"><div class="grow"><div class="t1">${esc(c.number)}</div><div class="t2">${C.displayDateTime(c.at)}</div></div><span class="num">−${money(c.totals.grandTotal)}</span></button>`).join('')}` : ''}`,
-    `${!fresh && sale.status !== 'cancelled' ? '<button class="btn" id="ivReturn">Return items</button><button class="btn bad" id="ivCancel">Cancel bill</button>' : ''}<span class="grow"></span>
-     <button class="btn wa${fresh ? ' big' : ''}" id="ivWa">${esc(t('whatsapp'))}</button><button class="btn${fresh ? ' big' : ''}" id="ivMail">✉ Email</button><button class="btn${fresh ? ' big' : ''}" id="ivPrint">🖨 ${esc(t('print'))}</button>${fresh ? `<button class="btn pri big" data-close>＋ ${esc(t('newBill'))}</button>` : ''}`, { wide: true });
-  $('#ivPrint', m).onclick = () => printDoc(invoiceHtml(sale), sale.number);
-  $('#ivWa', m).onclick = () => whatsappReceipt(sale, 'invoice');
-  $('#ivMail', m).onclick = () => emailReceipt(sale, 'invoice');
-  m.querySelectorAll('[data-cn]').forEach(b => b.onclick = () => showCreditNote(S.creditNotes.find(x => x.id === b.dataset.cn)));
-  $('#ivReturn', m)?.addEventListener('click', () => { m.close(); returnModal(sale); });
-  $('#ivCancel', m)?.addEventListener('click', () => { m.close(); cancelSale(sale); });
-}
-function returnModal(sale) {
-  const left = C.returnableQty(sale, S.creditNotes);
-  if (left.every(q => !q)) return toast('Everything on this bill is already returned');
-  const m = modal(`Return — ${sale.number}`, `<p class="hint">Creates a GST credit note (s.34) and puts stock back${isMetal() ? ' (cut metal pieces are not put back: receive them as stock if you keep them)' : ''}.</p>
+    <p class="hint"><b>Write email</b> opens ${q?"your mail app (Gmail)":ue?"your Mail app":"Gmail"} with the address and the bill written out — you press Send there (leave the address empty to choose it there).<br><b>Send receipt picture</b> ${q?"opens the share menu — choose Gmail and the picture is attached.":"saves the picture so you can attach it."}</p>`,'<button class="btn" id="emImg">🖼 Send receipt picture</button><span class="grow"></span><button class="btn pri big" id="emGo">✉ Write email</button>');r("#emGo",s).onclick=()=>{const o=r("#emTo",s).value.trim();if(o&&!Cs(o))return w("Check the email address");const n=`${t==="cn"?"Credit note":i.docType} ${e.number} — ${i.shop.name}`,l=p.cleanText(t==="cn"?ba(e):ha(e)).replace(/\*/g,"").slice(0,1500);if(s.close(),ue){location.href=`mailto:${encodeURIComponent(o)}?subject=${encodeURIComponent(n)}&body=${encodeURIComponent(l)}`;return}if(q)return Ie(`mailto:${encodeURIComponent(o)}?subject=${encodeURIComponent(n)}&body=${encodeURIComponent(l)}`);Ie(`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(o)}&su=${encodeURIComponent(n)}&body=${encodeURIComponent(l)}`)},r("#emImg",s).onclick=async()=>{const o=r("#emImg",s);o.disabled=!0,o.textContent="Making picture…";try{await va(e,t,"Picture saved — attach it to your email"),s.close()}catch(n){/cancel|abort/i.test(n.message)||w("Could not share picture: "+n.message),o.disabled=!1,o.textContent="🖼 Send receipt picture"}}}function We(e,t){const s=Te(e,t)?.customer?.name||S("walkin"),o=t==="cn"?`<div class="t1">${d(e.number)} <span class="tag">Credit note</span></div><div class="t2">${p.displayDateTime(e.at)} · ${d(s)} · ${d(st(e.refundMode))}</div>`:`<div class="t1">${d(e.number)} ${e.status==="cancelled"?'<span class="tag low">Cancelled</span>':""}</div><div class="t2">${p.displayDateTime(e.at)} · ${d(s)} · ${e.payments.map(l=>oe(l.mode)).join("+")}</div>`,n=t==="cn"?`−${v(e.totals.grandTotal)}`:v(e.bill.grandTotal);return`<div class="li rrow"><button class="grow rview" data-view="${t}:${e.id}">${o}</button>
+    <b class="num">${n}</b>
+    <button class="btn sm wa" data-wa="${t}:${e.id}" aria-label="WhatsApp ${d(e.number)}">WhatsApp</button></div>`}function ya(e){const[t,i]=e.split(":");return{kind:t,doc:t==="cn"?a.creditNotes.find(s=>s.id===i):a.sales.find(s=>s.id===i)}}function ze(e,t=()=>{}){e.querySelectorAll("[data-view]").forEach(i=>i.onclick=()=>{const{kind:s,doc:o}=ya(i.dataset.view);t(),s==="cn"?Nt(o):Lt(o)}),e.querySelectorAll("[data-wa]").forEach(i=>i.onclick=()=>{const{kind:s,doc:o}=ya(i.dataset.wa);It(o,s)})}function Nt(e){const t=R(e.number,`<div style="background:#f0f0f0;padding:10px;border-radius:10px;overflow:auto">${Qe(e,void 0,"cn")}</div>`,`<span class="grow"></span><button class="btn ok" id="cnWa">${d(S("whatsapp"))}</button><button class="btn" id="cnMail">✉ Email</button><button class="btn" id="cnPrint">🖨 ${d(S("print"))}</button>`,{wide:!0});r("#cnPrint",t).onclick=()=>At(Qe(e,void 0,"cn"),e.number),r("#cnWa",t).onclick=()=>It(e,"cn"),r("#cnMail",t).onclick=()=>ga(e,"cn")}function Rt(){const e=r("#page-receipts");a.rq??(a.rq=""),a.rr??(a.rr="today");const i={today:p.istDate(),7:p.istDate(Date.now()-6*864e5),30:p.istDate(Date.now()-29*864e5),all:"0000-00-00"}[a.rr],s=a.rq.trim().toLowerCase(),o=s.replace(/\D/g,""),n=(u,b)=>{if(p.istDate(u.at)<i)return!1;if(!s)return!0;const h=Te(u,b),y=h?.customer||{};return u.number.toLowerCase().includes(s)||(y.name||"").toLowerCase().includes(s)||o.length>=4&&(y.phone||"").includes(o)},l=[...a.sales.filter(u=>n(u,"invoice")).map(u=>({d:u,k:"invoice"})),...a.creditNotes.filter(u=>n(u,"cn")).map(u=>({d:u,k:"cn"}))].sort((u,b)=>b.d.at-u.d.at),c=l.filter(u=>u.k==="invoice"&&u.d.status!=="cancelled").reduce((u,b)=>u+b.d.bill.grandTotal,0);e.innerHTML=`<div class="toolbar"><input id="rcq" type="search" placeholder="Bill number, customer name or phone" value="${d(a.rq)}"></div>
+    <div class="toolbar">${[["today",S("today")],["7","7 days"],["30","30 days"],["all","All"]].map(([u,b])=>`<button class="btn sm${a.rr===u?" pri":""}" data-rr="${u}">${d(b)}</button>`).join("")}
+      <span class="hint grow" style="text-align:right">${l.length} receipts · ${v(c)}</span></div>
+    <div class="list" id="rcList">${l.slice(0,300).map(u=>We(u.d,u.k)).join("")||'<div class="empty">No receipts found.</div>'}</div>
+    ${l.length>300?'<p class="hint">Showing the latest 300 — search to find older receipts.</p>':""}`,r("#rcq").oninput=u=>{a.rq=u.target.value,Rt();const b=r("#rcq");b.focus(),b.setSelectionRange(99,99)},e.querySelectorAll("[data-rr]").forEach(u=>u.onclick=()=>{a.rr=u.dataset.rr,Rt()}),ze(e)}function Lt(e,t=!1,{expand:i=!1}={}){const s=a.creditNotes.filter(l=>l.invoiceId===e.id),o=t?`<div class="done-hero"><div class="done-tick">✓</div><b class="num">${v(e.bill.grandTotal)}</b>
+      <span>${e.payments.map(l=>d(oe(l.mode))).join(" + ")}${e.change?` · ${d("Change")} ${v(e.change)}`:""}</span><small>${d(e.number)}${e.customer?" · "+d(e.customer.name):""}</small></div>
+      <details class="preview"${i?" open":""}><summary>Show receipt</summary>`:"",n=R(t?"Sale complete":e.number,`${o}<div style="background:#f0f0f0;padding:10px;border-radius:10px;overflow:auto">${Qe(e)}</div>${t?"</details>":""}
+    ${s.length?`<h3>Credit notes</h3>${s.map(l=>`<button class="li" data-cn="${l.id}"><div class="grow"><div class="t1">${d(l.number)}</div><div class="t2">${p.displayDateTime(l.at)}</div></div><span class="num">−${v(l.totals.grandTotal)}</span></button>`).join("")}`:""}`,`${!t&&e.status!=="cancelled"?'<button class="btn" id="ivReturn">Return items</button><button class="btn bad" id="ivCancel">Cancel bill</button>':""}<span class="grow"></span>
+     <button class="btn wa${t?" big":""}" id="ivWa">${d(S("whatsapp"))}</button><button class="btn${t?" big":""}" id="ivMail">✉ Email</button><button class="btn${t?" big":""}" id="ivPrint">🖨 ${d(S("print"))}</button>${t?`<button class="btn pri big" data-close>＋ ${d(S("newBill"))}</button>`:""}`,{wide:!0});r("#ivPrint",n).onclick=()=>At(Qe(e),e.number),r("#ivWa",n).onclick=()=>It(e,"invoice"),r("#ivMail",n).onclick=()=>ga(e,"invoice"),n.querySelectorAll("[data-cn]").forEach(l=>l.onclick=()=>Nt(a.creditNotes.find(c=>c.id===l.dataset.cn))),r("#ivReturn",n)?.addEventListener("click",()=>{n.close(),As(e)}),r("#ivCancel",n)?.addEventListener("click",()=>{n.close(),Is(e)})}function As(e){const t=p.returnableQty(e,a.creditNotes);if(t.every(n=>!n))return w("Everything on this bill is already returned");const i=R(`Return — ${e.number}`,`<p class="hint">Creates a GST credit note (s.34) and puts stock back${E()?" (cut metal pieces are not put back: receive them as stock if you keep them)":""}.</p>
     <table><tr><th>Item</th><th class="r">Can return</th><th class="r">Return qty</th></tr>
-    ${sale.bill.lines.map((l, i) => left[i] ? `<tr><td>${esc(l.name)}</td><td class="r">${fmtQty(left[i], l.unit)}</td><td class="r"><input data-ri="${i}" type="number" inputmode="decimal" min="0" max="${left[i]}" step="${C.LOOSE_UNITS.has(l.unit) ? 0.001 : 1}" value="0" style="width:90px"></td></tr>` : '').join('')}</table>
-    <div class="grid2"><label>Refund as<select id="rtMode"><option value="Cash">Cash</option><option value="UPI">UPI</option>${sale.customer?.id ? `<option value="Khata">${metalWords() ? 'Reduce credit due' : 'Reduce udhaar (khata)'}</option>` : ''}</select></label>
-    <label>Reason<input id="rtReason" maxlength="80" placeholder="Damaged / wrong item"></label></div><p id="rtSum" class="due num"></p>`,
-    `<button class="btn pri" id="rtSave">Create credit note</button>`, { wide: true });
-  const picks = () => { const p = {}; m.querySelectorAll('[data-ri]').forEach(inp => { const i = Number(inp.dataset.ri), q = Math.min(Number(inp.value) || 0, left[i]); if (q > 0) p[i] = q; }); return p; };
-  const upd = () => { $('#rtSum', m).textContent = money(C.buildCreditNoteLines(sale, picks()).grandTotal); };
-  m.querySelectorAll('[data-ri]').forEach(i => i.oninput = upd); upd();
-  $('#rtSave', m).onclick = async () => {
-    const totals = C.buildCreditNoteLines(sale, picks());
-    if (!totals.lines.length) return toast('Enter a quantity to return');
-    const at = Date.now(), n = C.nextDocNumber(S.counters, 'CN', Sync.prefix(S.settings.cnPrefix), at);
-    const cn = { id: uid(), number: n.number, seq: n.seq, fy: n.fy, at, invoiceId: sale.id, totals, refundMode: $('#rtMode', m).value, reason: $('#rtReason', m).value.trim(), status: 'issued' };
-    const writes = [{ store: 'creditNotes', value: cn }, { store: 'kv', value: { key: 'counters', value: n.counters } }];
-    const changed = [];
-    for (const l of totals.lines) { const pr = S.products.find(x => x.id === l.productId); if (pr && !pr.metal) { const np = { ...pr, stock: Math.round((pr.stock + l.qty) * 1000) / 1000 }; changed.push(np); writes.push({ store: 'products', value: np }); } }
-    let k; if (cn.refundMode === 'Khata') { k = { id: uid(), customerId: sale.customer.id, at, amountPaise: -totals.grandTotal, type: 'return', ref: cn.number }; writes.push({ store: 'khata', value: k }); }
-    await db.writeAll(writes);
-    S.counters = n.counters; S.creditNotes.unshift(cn); if (k) S.khata.push(k);
-    for (const np of changed) S.products = S.products.map(x => x.id === np.id ? np : x);
-    m.close(); toast(`Credit note ${cn.number} — refund ${money(totals.grandTotal)}`);
-    showCreditNote(cn);
-    if (S.page === 'reports') renderReports();
-  };
-}
-async function cancelSale(sale) {
-  if (S.creditNotes.some(c => c.invoiceId === sale.id && c.status !== 'cancelled')) return toast('This bill has a return. Use another credit note instead.');
-  const m = modal('Cancel bill ' + sale.number, `<div class="alert warn">Cancel only if the sale did not happen (wrong bill) and <b>before</b> you file GSTR-1 for this month. After filing, use “Return items” to issue a credit note. The number stays in the series and is reported as cancelled.</div>
-    <label>Reason (optional)<input id="cxReason" maxlength="80" placeholder="e.g. wrong bill, customer left" autofocus></label>`, `<button class="btn bad" id="cxOk">Cancel bill</button>`);
-  // There are no staff logins in this app, so whoever uses it is treated as the owner: the reason is optional.
-  // (If cashier logins are added later, make it required for cashiers here.)
-  $('#cxOk', m).onclick = async () => {
-    const reason = $('#cxReason', m).value.trim();
-    const upd = { ...sale, status: 'cancelled', cancelledAt: Date.now(), cancelReason: reason };
-    const writes = [{ store: 'sales', value: upd }], changed = [];
-    for (const l of sale.bill.lines) { const pr = S.products.find(x => x.id === l.productId); if (pr && !pr.metal) { const np = { ...pr, stock: Math.round((pr.stock + l.qty) * 1000) / 1000 }; changed.push(np); writes.push({ store: 'products', value: np }); } }
-    const metal = Metal.cancelSale(sale); writes.push(...metal.writes);
-    const kOrig = S.khata.filter(k => k.saleId === sale.id).reduce((a, k) => a + k.amountPaise, 0);
-    let k; if (kOrig) { k = { id: uid(), customerId: sale.customer.id, at: Date.now(), amountPaise: -kOrig, type: 'cancel', ref: sale.number }; writes.push({ store: 'khata', value: k }); }
-    await db.writeAll(writes);
-    S.sales = S.sales.map(x => x.id === sale.id ? upd : x); if (k) S.khata.push(k);
-    for (const np of changed) S.products = S.products.map(x => x.id === np.id ? np : x);
-    metal.commit();
-    m.close(); toast(metal.skipped ? `Bill cancelled. ${metal.skipped} stock piece${metal.skipped > 1 ? 's were' : ' was'} cut again since, so check your stock.` : 'Bill cancelled'); if (S.page === 'reports') renderReports();
-  };
-}
-
-/* ================= khata ================= */
-function remindCustomer(c) {
-  const bal = balanceOf(c.id);
-  if (!c.phone) return toast('Add a mobile number for this customer first');
-  if (!c.waConsent) return toast('Customer has not agreed to WhatsApp messages — open the customer and edit');
-  const txt = `Namaste ${c.name} 🙏\nYour pending amount at ${S.settings.shopName} is *${money(bal)}*.` + (S.settings.upiVpa ? `\nPay easily by UPI: ${C.upiUri({ vpa: S.settings.upiVpa, payeeName: S.settings.upiName, amountPaise: bal, note: W().Udhaar })}` : '') + '\nThank you!';
-  openExternal(waLink(c.phone, txt));
-}
-function renderKhata() {
-  const p = $('#page-khata');
-  const rows = S.customers.filter(c => !c.deleted).map(c => {
-    const last = S.khata.filter(k => k.customerId === c.id).reduce((m, k) => Math.max(m, k.at), 0);
-    return { c, bal: balanceOf(c.id), last };
-  });
-  const q = S.khataFilter.toLowerCase();
-  const list = rows.filter(r => !q || r.c.name.toLowerCase().includes(q) || (r.c.phone || '').includes(q)).sort((a, b) => b.bal - a.bal || b.last - a.last);
-  const totalDue = rows.reduce((a, r) => a + Math.max(0, r.bal), 0), totalAdv = rows.reduce((a, r) => a + Math.max(0, -r.bal), 0);
-  const ago = at => { if (!at) return ''; const d = Math.floor((Date.now() - at) / 864e5); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : `${d} days ago`; };
-  p.innerHTML = `<div class="khata-sum card"><div><span>${esc(t('youGet'))}</span><b class="num owes">${money(totalDue)}</b><small>${plural(rows.filter(r => r.bal > 0).length, 'customer')}</small></div>
-      <div><span>${esc(t('advance'))}</span><b class="num clear">${money(totalAdv)}</b><small>${plural(rows.filter(r => r.bal < 0).length, 'customer')}</small></div></div>
-    <div class="toolbar"><input id="kq" type="search" placeholder="🔍 Search name or phone" value="${esc(S.khataFilter)}"><button class="btn pri" id="kNew">＋ New customer</button></div>
-    <div class="list">${list.map(({ c, bal, last }) => `<div class="li krow"><button class="grow kopen" data-k="${c.id}">${avatar(c.name)}<span class="kinfo"><span class="t1">${esc(c.name)}</span><span class="t2">${esc(c.phone || 'No phone')}${last ? ' · ' + ago(last) : ''}</span></span></button>
-      <span class="kbal"><b class="num ${bal > 0 ? 'owes' : 'clear'}">${bal > 0 ? money(bal) : bal < 0 ? money(-bal) : '✓'}</b><small>${bal > 0 ? esc(t('youGet')) : bal < 0 ? esc(t('advance')) : 'settled'}</small></span>
-      ${bal > 0 && c.phone ? `<button class="btn sm wa" data-remind="${c.id}" aria-label="Remind ${esc(c.name)} on WhatsApp">${esc(t('remindShort'))}</button>` : ''}</div>`).join('') || '<div class="empty">No customers yet. Add one, or pick a customer while billing.</div>'}</div>`;
-  $('#kq').oninput = e => { S.khataFilter = e.target.value; renderKhata(); $('#kq').focus(); $('#kq').setSelectionRange(99, 99); };
-  $('#kNew').onclick = () => customerModal({}, () => renderKhata());
-  p.querySelectorAll('[data-k]').forEach(b => b.onclick = () => customerDetail(b.dataset.k));
-  p.querySelectorAll('[data-remind]').forEach(b => b.onclick = () => remindCustomer(customerById(b.dataset.remind)));
-}
-function customerDetail(id) {
-  const c = customerById(id), bal = balanceOf(id);
-  const entries = S.khata.filter(k => k.customerId === id).sort((a, b) => b.at - a.at);
-  const label = { sale: W().Udhaar + ' sale', payment: 'Payment received', return: 'Return', cancel: 'Bill cancelled', adjust: 'Opening balance' };
-  const mySales = S.sales.filter(s => s.customer?.id === id);
-  const myIds = new Set(mySales.map(s => s.id));
-  const receipts = [...mySales.map(d => ({ d, k: 'invoice' })), ...S.creditNotes.filter(c => myIds.has(c.invoiceId)).map(d => ({ d, k: 'cn' }))].sort((a, b) => b.d.at - a.d.at);
-  const boughtTotal = mySales.filter(s => s.status !== 'cancelled').reduce((a, s) => a + s.bill.grandTotal, 0);
-  const m = modal(c.name, `<div class="due num ${bal > 0 ? 'owes' : 'clear'}">${bal > 0 ? money(bal) + ' due' : bal < 0 ? 'Advance ' + money(-bal) : 'No dues ✓'}</div>
-    <p class="hint" style="text-align:center">${esc(c.phone || '')}</p>
+    ${e.bill.lines.map((n,l)=>t[l]?`<tr><td>${d(n.name)}</td><td class="r">${ae(t[l],n.unit)}</td><td class="r"><input data-ri="${l}" type="number" inputmode="decimal" min="0" max="${t[l]}" step="${p.LOOSE_UNITS.has(n.unit)?.001:1}" value="0" style="width:90px"></td></tr>`:"").join("")}</table>
+    <div class="grid2"><label>Refund as<select id="rtMode"><option value="Cash">Cash</option><option value="UPI">UPI</option>${e.customer?.id?`<option value="Khata">${de()?"Reduce credit due":"Reduce udhaar (khata)"}</option>`:""}</select></label>
+    <label>Reason<input id="rtReason" maxlength="80" placeholder="Damaged / wrong item"></label></div><p id="rtSum" class="due num"></p>`,'<button class="btn pri" id="rtSave">Create credit note</button>',{wide:!0}),s=()=>{const n={};return i.querySelectorAll("[data-ri]").forEach(l=>{const c=Number(l.dataset.ri),u=Math.min(Number(l.value)||0,t[c]);u>0&&(n[c]=u)}),n},o=()=>{r("#rtSum",i).textContent=v(p.buildCreditNoteLines(e,s()).grandTotal)};i.querySelectorAll("[data-ri]").forEach(n=>n.oninput=o),o(),r("#rtSave",i).onclick=async()=>{const n=p.buildCreditNoteLines(e,s());if(!n.lines.length)return w("Enter a quantity to return");const l=Date.now(),c=p.nextDocNumber(a.counters,"CN",H.prefix(a.settings.cnPrefix),l),u={id:U(),number:c.number,seq:c.seq,fy:c.fy,at:l,invoiceId:e.id,totals:n,refundMode:r("#rtMode",i).value,reason:r("#rtReason",i).value.trim(),status:"issued"},b=[{store:"creditNotes",value:u},{store:"kv",value:{key:"counters",value:c.counters}}],h=[];for(const I of n.lines){const P=a.products.find(C=>C.id===I.productId);if(P&&!P.metal){const C={...P,stock:Math.round((P.stock+I.qty)*1e3)/1e3};h.push(C),b.push({store:"products",value:C})}}let y;u.refundMode==="Khata"&&(y={id:U(),customerId:e.customer.id,at:l,amountPaise:-n.grandTotal,type:"return",ref:u.number},b.push({store:"khata",value:y})),await A.writeAll(b),a.counters=c.counters,a.creditNotes.unshift(u),y&&a.khata.push(y);for(const I of h)a.products=a.products.map(P=>P.id===I.id?I:P);i.close(),w(`Credit note ${u.number} — refund ${v(n.grandTotal)}`),Nt(u),a.page==="reports"&&xe()}}async function Is(e){if(a.creditNotes.some(i=>i.invoiceId===e.id&&i.status!=="cancelled"))return w("This bill has a return. Use another credit note instead.");const t=R("Cancel bill "+e.number,`<div class="alert warn">Cancel only if the sale did not happen (wrong bill) and <b>before</b> you file GSTR-1 for this month. After filing, use “Return items” to issue a credit note. The number stays in the series and is reported as cancelled.</div>
+    <label>Reason (optional)<input id="cxReason" maxlength="80" placeholder="e.g. wrong bill, customer left" autofocus></label>`,'<button class="btn bad" id="cxOk">Cancel bill</button>');r("#cxOk",t).onclick=async()=>{const i=r("#cxReason",t).value.trim(),s={...e,status:"cancelled",cancelledAt:Date.now(),cancelReason:i},o=[{store:"sales",value:s}],n=[];for(const b of e.bill.lines){const h=a.products.find(y=>y.id===b.productId);if(h&&!h.metal){const y={...h,stock:Math.round((h.stock+b.qty)*1e3)/1e3};n.push(y),o.push({store:"products",value:y})}}const l=L.cancelSale(e);o.push(...l.writes);const c=a.khata.filter(b=>b.saleId===e.id).reduce((b,h)=>b+h.amountPaise,0);let u;c&&(u={id:U(),customerId:e.customer.id,at:Date.now(),amountPaise:-c,type:"cancel",ref:e.number},o.push({store:"khata",value:u})),await A.writeAll(o),a.sales=a.sales.map(b=>b.id===e.id?s:b),u&&a.khata.push(u);for(const b of n)a.products=a.products.map(h=>h.id===b.id?b:h);l.commit(),t.close(),w(l.skipped?`Bill cancelled. ${l.skipped} stock piece${l.skipped>1?"s were":" was"} cut again since, so check your stock.`:"Bill cancelled"),a.page==="reports"&&xe()}}function $a(e){const t=Y(e.id);if(!e.phone)return w("Add a mobile number for this customer first");if(!e.waConsent)return w("Customer has not agreed to WhatsApp messages — open the customer and edit");const i=`Namaste ${e.name} 🙏
+Your pending amount at ${a.settings.shopName} is *${v(t)}*.`+(a.settings.upiVpa?`
+Pay easily by UPI: ${p.upiUri({vpa:a.settings.upiVpa,payeeName:a.settings.upiName,amountPaise:t,note:_().Udhaar})}`:"")+`
+Thank you!`;Ie(fa(e.phone,i))}function ye(){const e=r("#page-khata"),t=a.customers.filter(c=>!c.deleted).map(c=>{const u=a.khata.filter(b=>b.customerId===c.id).reduce((b,h)=>Math.max(b,h.at),0);return{c,bal:Y(c.id),last:u}}),i=a.khataFilter.toLowerCase(),s=t.filter(c=>!i||c.c.name.toLowerCase().includes(i)||(c.c.phone||"").includes(i)).sort((c,u)=>u.bal-c.bal||u.last-c.last),o=t.reduce((c,u)=>c+Math.max(0,u.bal),0),n=t.reduce((c,u)=>c+Math.max(0,-u.bal),0),l=c=>{if(!c)return"";const u=Math.floor((Date.now()-c)/864e5);return u<=0?"today":u===1?"yesterday":`${u} days ago`};e.innerHTML=`<div class="khata-sum card"><div><span>${d(S("youGet"))}</span><b class="num owes">${v(o)}</b><small>${Ae(t.filter(c=>c.bal>0).length,"customer")}</small></div>
+      <div><span>${d(S("advance"))}</span><b class="num clear">${v(n)}</b><small>${Ae(t.filter(c=>c.bal<0).length,"customer")}</small></div></div>
+    <div class="toolbar"><input id="kq" type="search" placeholder="🔍 Search name or phone" value="${d(a.khataFilter)}"><button class="btn pri" id="kNew">＋ New customer</button></div>
+    <div class="list">${s.map(({c,bal:u,last:b})=>`<div class="li krow"><button class="grow kopen" data-k="${c.id}">${_e(c.name)}<span class="kinfo"><span class="t1">${d(c.name)}</span><span class="t2">${d(c.phone||"No phone")}${b?" · "+l(b):""}</span></span></button>
+      <span class="kbal"><b class="num ${u>0?"owes":"clear"}">${u>0?v(u):u<0?v(-u):"✓"}</b><small>${u>0?d(S("youGet")):u<0?d(S("advance")):"settled"}</small></span>
+      ${u>0&&c.phone?`<button class="btn sm wa" data-remind="${c.id}" aria-label="Remind ${d(c.name)} on WhatsApp">${d(S("remindShort"))}</button>`:""}</div>`).join("")||'<div class="empty">No customers yet. Add one, or pick a customer while billing.</div>'}</div>`,r("#kq").oninput=c=>{a.khataFilter=c.target.value,ye(),r("#kq").focus(),r("#kq").setSelectionRange(99,99)},r("#kNew").onclick=()=>Pt({},()=>ye()),e.querySelectorAll("[data-k]").forEach(c=>c.onclick=()=>Ve(c.dataset.k)),e.querySelectorAll("[data-remind]").forEach(c=>c.onclick=()=>$a(ee(c.dataset.remind)))}function Ve(e){const t=ee(e),i=Y(e),s=a.khata.filter(h=>h.customerId===e).sort((h,y)=>y.at-h.at),o={sale:_().Udhaar+" sale",payment:"Payment received",return:"Return",cancel:"Bill cancelled",adjust:"Opening balance"},n=a.sales.filter(h=>h.customer?.id===e),l=new Set(n.map(h=>h.id)),c=[...n.map(h=>({d:h,k:"invoice"})),...a.creditNotes.filter(h=>l.has(h.invoiceId)).map(h=>({d:h,k:"cn"}))].sort((h,y)=>y.d.at-h.d.at),u=n.filter(h=>h.status!=="cancelled").reduce((h,y)=>h+y.bill.grandTotal,0),b=R(t.name,`<div class="due num ${i>0?"owes":"clear"}">${i>0?v(i)+" due":i<0?"Advance "+v(-i):"No dues ✓"}</div>
+    <p class="hint" style="text-align:center">${d(t.phone||"")}</p>
     <div class="row" style="justify-content:center;margin:10px 0">
-      <button class="btn pri" id="cdPay">${esc(t('receive'))}</button>
-      <button class="btn" id="cdRemind"${bal > 0 && c.phone ? '' : ' disabled'}>${esc(t('remind'))}</button>
+      <button class="btn pri" id="cdPay">${d(S("receive"))}</button>
+      <button class="btn" id="cdRemind"${i>0&&t.phone?"":" disabled"}>${d(S("remind"))}</button>
       <button class="btn ghost" id="cdOpen">Opening balance</button>
       <button class="btn ghost" id="cdEdit">Edit</button></div>
-    ${!c.waConsent && c.phone ? '<p class="hint" style="text-align:center">Customer has not agreed to WhatsApp reminders — ask before sending.</p>' : ''}
-    <div class="seg" role="tablist"><button class="on" data-tab="rc" role="tab">Receipts (${receipts.length})</button><button data-tab="kh" role="tab">${W().Khata} entries (${entries.length})</button></div>
-    <div data-pane="rc"><p class="hint">Total bought: <b class="num">${money(boughtTotal)}</b></p>
-      <div class="list">${receipts.map(r => receiptRow(r.d, r.k)).join('') || '<div class="empty">No receipts yet.</div>'}</div></div>
-    <div data-pane="kh" hidden><table><tr><th>Date</th><th>Entry</th><th class="r">Amount</th></tr>${entries.map(e => `<tr><td>${C.displayDateTime(e.at)}</td><td>${esc(label[e.type] || e.type)} ${e.mode ? '· ' + esc(C.PAY_MODES[e.mode]) : ''}<br><span class="hint">${esc(e.ref || '')}</span></td><td class="r num ${e.amountPaise > 0 ? 'owes' : 'clear'}">${e.amountPaise > 0 ? '+' : '−'}${money(Math.abs(e.amountPaise))}</td></tr>`).join('') || '<tr><td colspan="3" class="hint">No entries.</td></tr>'}</table></div>
-    ${bal === 0 && !entries.length && !receipts.length ? '<button class="btn bad sm" id="cdDel" style="margin-top:12px">Delete customer</button>' : ''}`, '', { wide: true });
-  m.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
-    m.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b));
-    m.querySelectorAll('[data-pane]').forEach(x => { x.hidden = x.dataset.pane !== b.dataset.tab; });
-  });
-  wireReceiptRows(m);
-  $('#cdEdit', m).onclick = () => { m.close(); customerModal(c, () => { renderKhata(); customerDetail(id); }); };
-  $('#cdPay', m).onclick = () => { m.close(); receivePayment(c); };
-  $('#cdOpen', m).onclick = () => { m.close(); openingBalance(c); };
-  $('#cdRemind', m).onclick = () => remindCustomer(c);
-  $('#cdDel', m)?.addEventListener('click', async () => {
-    if (!await confirmBox('Delete customer?', `Remove ${c.name}? Bills already issued keep their details.`, 'Delete', true)) return;
-    const rec = { id: c.id, deleted: true, name: 'Deleted customer', createdAt: c.createdAt };
-    await db.put('customers', rec); S.customers = S.customers.map(x => x.id === c.id ? rec : x); m.close(); renderKhata();
-  });
-}
-function openingBalance(c) {
-  const m = modal(`Opening balance — ${c.name}`, `<label>Amount the customer already owes you (₹)<input id="obA" type="number" inputmode="decimal" autofocus></label>`, `<button class="btn pri" id="obS">Add</button>`);
-  $('#obS', m).onclick = async () => {
-    const a = C.parsePaise($('#obA', m).value); if (!a) return toast('Enter an amount');
-    const e = { id: uid(), customerId: c.id, at: Date.now(), amountPaise: a, type: 'adjust', ref: 'Old balance' };
-    await db.put('khata', e); S.khata.push(e); m.close(); renderKhata(); customerDetail(c.id);
-  };
-}
-function receivePayment(c) {
-  const bal = balanceOf(c.id);
-  let mode = 'cash';
-  const m = modal(`${t('receive')} — ${c.name}`, '<div id="rpB"></div>', `<button class="btn ok big" id="rpOk">✓ ${esc(t('received'))}</button>`);
-  const draw = () => {
-    const amt = C.parsePaise($('#rpA', m)?.value) ?? bal;
-    $('#rpB', m).innerHTML = `<p class="hint">Due: ${money(bal)}</p>
-      <div class="paygrid" style="grid-template-columns:1fr 1fr">${['cash', 'upi'].map(k => `<button data-m="${k}" class="${mode === k ? 'on' : ''}">${esc(MODE_LABEL(k))}</button>`).join('')}</div>
-      <label>Amount (₹)<input id="rpA" type="number" inputmode="decimal" value="${amt > 0 ? C.plain(amt) : ''}"></label>
-      ${mode === 'upi' && S.settings.upiVpa && amt > 0 ? `<div class="upi-box"><div class="qr">${qrSvg(C.upiUri({ vpa: S.settings.upiVpa, payeeName: S.settings.upiName, amountPaise: amt, note: `${W().Udhaar} ${S.settings.shopName}`.slice(0, 50) }))}</div><label style="text-align:left">UTR (optional)<input id="rpUtr" inputmode="numeric" maxlength="12"></label></div>` : ''}`;
-    m.querySelectorAll('[data-m]').forEach(b => b.onclick = () => { mode = b.dataset.m; draw(); });
-    $('#rpA', m).onchange = draw;
-  };
-  draw();
-  $('#rpOk', m).onclick = async () => {
-    const a = C.parsePaise($('#rpA', m).value); if (!a) return toast('Enter an amount');
-    if (mode === 'cash' && a >= C.LIMITS.CASH_269ST) return toast('Cash of ₹2 lakh or more is not allowed (s.269ST)');
-    const utr = $('#rpUtr', m)?.value.trim() || '';
-    if (utr && !C.validUtr(utr)) return toast('UTR is 12 digits');
-    const e = { id: uid(), customerId: c.id, at: Date.now(), amountPaise: -a, type: 'payment', mode, utr, ref: utr ? `UTR ${utr}` : '' };
-    await db.put('khata', e); S.khata.push(e); m.close(); toast(`Received ${money(a)} from ${c.name}`);
-    if (S.page === 'khata') renderKhata(); customerDetail(c.id);
-  };
-}
-
-/* ================= items ================= */
-function itemsTabs() {
-  S.itemsTab ??= 'items';
-  const n = S.products.filter(x => x.active !== false && x.promo && !x.promo.off).length;
-  return `<div class="seg pagetabs" role="tablist">${[['items', '📦 ' + t('nav.items')], ...(isMetal() ? [['grades', '⚙ Material names']] : []), ['depts', '🗂 Departments'], ['offers', `🏷 Offers${n ? ' (' + n + ')' : ''}`]].map(([k, l]) =>
-    `<button data-itab="${k}" role="tab" aria-selected="${S.itemsTab === k}" class="${S.itemsTab === k ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>`;
-}
-function bindItemsTabs(p) { p.querySelectorAll('[data-itab]').forEach(b => b.onclick = () => { S.itemsTab = b.dataset.itab; renderItems(); }); }
-function renderItems() {
-  const p = $('#page-items');
-  S.itemsTab ??= 'items';
-  if (S.itemsTab === 'stock' || (!isMetal() && S.itemsTab === 'grades')) S.itemsTab = 'items';
-  if (S.itemsTab === 'grades') return Metal.renderGrades(p);
-  if (S.itemsTab === 'depts') return renderDepartments(p);
-  if (S.itemsTab === 'offers') return renderOffers(p);
-  const f = S.itemsFilter.toLowerCase();
-  const lowOnly = f === ':low';
-  const list = S.products.filter(x => x.active !== false && (lowOnly ? x.stock <= (x.lowStock || 0) : (!f || x.name.toLowerCase().includes(f) || (x.barcode || '').includes(f) || (x.hsn || '').includes(f))))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const low = S.products.filter(x => x.active !== false && x.stock <= (x.lowStock || 0)).length;
-  p.innerHTML = `${itemsTabs()}<div class="toolbar"><input id="iq" type="search" placeholder="Search name, barcode or HSN" value="${lowOnly ? '' : esc(S.itemsFilter)}">
-      <button class="btn${lowOnly ? ' pri' : ''}" id="iLow">Low stock (${low})</button>
-      ${isMetal() ? '<button class="btn pri" id="iNewMat">＋ Material</button>' : ''}<button class="btn${isMetal() ? '' : ' pri'}" id="iNew">＋ ${esc(isMetal() ? 'Other item' : t('addItem'))}</button></div>
-    <div class="toolbar"><button class="btn sm" id="iMiracle">⬆ Import from Miracle / Excel</button><button class="btn sm ghost" id="iImp">${lockTag('csv')}Import CSV</button><button class="btn sm ghost" id="iExp">${lockTag()}Export CSV</button><button class="btn sm ghost" id="iTpl">CSV template</button><input type="file" id="iFile" accept=".csv,text/csv" hidden></div>
-    <div class="list">${list.map(x => `<button class="li" data-i="${x.id}"><div class="grow"><div class="t1">${esc(x.name)} ${x.localName ? `<span class="hint">${esc(x.localName)}</span>` : ''}</div>
-      <div class="t2">${x.hsn ? 'HSN ' + esc(x.hsn) + ' · ' : ''}${x.gstRate < 0 ? '<b class="owes">GST not set</b>' : 'GST ' + x.gstRate + '%'}${x.mrpPaise ? ' · MRP ' + money(x.mrpPaise) : ''} · ${esc(x.category || '')}${x.metal ? ` · ${Metal.kgm(x).toFixed(3)} kg/m` : ''}</div>${C.promoStatus(x.promo, C.istDate(), x) === 'active' ? `<span class="offer">🏷 ${esc(C.promoLabel(x.promo))}</span>` : ''}</div>
-      <div style="text-align:right"><div class="num"><b>${money(x.pricePaise)}</b>${C.LOOSE_UNITS.has(x.unit) ? '/' + unitShort(x.unit) : ''}</div><span class="tag${x.stock <= (x.lowStock || 0) ? ' low' : ''}">Stock ${Number((Number(x.stock) || 0).toFixed(3))} ${unitShort(x.unit)}</span></div></button>`).join('') || '<div class="empty">No items.</div>'}</div>`;
-  bindItemsTabs(p);
-  $('#iq').oninput = e => { S.itemsFilter = e.target.value; renderItems(); $('#iq').focus(); $('#iq').setSelectionRange(99, 99); };
-  $('#iLow').onclick = () => { S.itemsFilter = lowOnly ? '' : ':low'; renderItems(); };
-  $('#iNew').onclick = () => productModal({});
-  $('#iNewMat')?.addEventListener('click', () => Metal.materialModal(null));
-  $('#iMiracle').onclick = () => (can('miracle') ? Metal.importModal() : toast('Import from Miracle / Excel is not part of your plan. Ask your provider to turn it on.'));
-  p.querySelectorAll('[data-i]').forEach(b => b.onclick = () => { const pr = S.products.find(x => x.id === b.dataset.i); pr.metal ? Metal.materialModal(pr) : productModal(pr); });
-  $('#iTpl').onclick = () => download('items-template.csv', C.toCsv(C.PRODUCT_CSV_HEADER, [['Toor Dal 1 kg', 'तूर दाल', '8900000000024', '0713', '5', '0', '180', '170', 'yes', 'PAC', '20', '5', 'Grocery']]));
-  $('#iExp').onclick = requirePro('Item list import / export (CSV)', () => download(`items-${C.istDate()}.csv`, C.toCsv(C.PRODUCT_CSV_HEADER, S.products.filter(x => x.active !== false).map(x => [x.name, x.localName, x.barcode, x.hsn, x.gstRate, x.cessRate || 0, x.mrpPaise ? C.plain(x.mrpPaise) : '', C.plain(x.pricePaise), x.priceIncludesTax !== false ? 'yes' : 'no', x.unit, x.stock, x.lowStock, x.category]))));
-  $('#iImp').onclick = requirePro('Item list import / export (CSV)', () => $('#iFile').click());
-  $('#iFile').onchange = async e => {
-    const file = e.target.files[0]; if (!file) return;
-    const rows = C.parseCsv(await file.text()); const head = rows.shift()?.map(h => h.trim().toLowerCase()) || [];
-    if (!head.includes('name') || !head.includes('price')) return toast('CSV needs at least name and price columns');
-    let ok = 0; const bad = [];
-    for (const [i, r] of rows.entries()) {
-      const obj = Object.fromEntries(head.map((h, j) => [h, r[j]]));
-      const { product, errors } = C.productFromRow(obj);
-      if (errors.length) { bad.push(`Row ${i + 2}: ${errors.join(', ')}`); continue; }
-      const existing = product.barcode && S.products.find(x => x.barcode === product.barcode);
-      const rec = { ...(existing || {}), ...product, id: existing?.id || uid(), active: true, editedAt: Date.now() };
-      await db.put('products', rec); S.products = S.products.filter(x => x.id !== rec.id).concat(rec); ok++;
-    }
-    renderItems();
-    modal('Import finished', `<p>${ok} items saved.</p>${bad.length ? `<div class="alert warn">${bad.slice(0, 30).map(esc).join('<br>')}</div>` : ''}`);
-  };
-}
-function renderDepartments(p) {
-  const reg = S.settings.regime === 'regular', list = departments();
-  const count = d => S.products.filter(x => x.active !== false && sameDept(x.category, d.name)).length;
-  p.innerHTML = `${itemsTabs()}<div class="toolbar"><p class="hint grow">Departments group items on the register (the tabs above the item tiles) and give new items${reg ? ' and department sales a default GST rate and HSN' : ' a home'}. Each item keeps its own GST rate.</p>
+    ${!t.waConsent&&t.phone?'<p class="hint" style="text-align:center">Customer has not agreed to WhatsApp reminders — ask before sending.</p>':""}
+    <div class="seg" role="tablist"><button class="on" data-tab="rc" role="tab">Receipts (${c.length})</button><button data-tab="kh" role="tab">${_().Khata} entries (${s.length})</button></div>
+    <div data-pane="rc"><p class="hint">Total bought: <b class="num">${v(u)}</b></p>
+      <div class="list">${c.map(h=>We(h.d,h.k)).join("")||'<div class="empty">No receipts yet.</div>'}</div></div>
+    <div data-pane="kh" hidden><table><tr><th>Date</th><th>Entry</th><th class="r">Amount</th></tr>${s.map(h=>`<tr><td>${p.displayDateTime(h.at)}</td><td>${d(o[h.type]||h.type)} ${h.mode?"· "+d(p.PAY_MODES[h.mode]):""}<br><span class="hint">${d(h.ref||"")}</span></td><td class="r num ${h.amountPaise>0?"owes":"clear"}">${h.amountPaise>0?"+":"−"}${v(Math.abs(h.amountPaise))}</td></tr>`).join("")||'<tr><td colspan="3" class="hint">No entries.</td></tr>'}</table></div>
+    ${i===0&&!s.length&&!c.length?'<button class="btn bad sm" id="cdDel" style="margin-top:12px">Delete customer</button>':""}`,"",{wide:!0});b.querySelectorAll("[data-tab]").forEach(h=>h.onclick=()=>{b.querySelectorAll("[data-tab]").forEach(y=>y.classList.toggle("on",y===h)),b.querySelectorAll("[data-pane]").forEach(y=>{y.hidden=y.dataset.pane!==h.dataset.tab})}),ze(b),r("#cdEdit",b).onclick=()=>{b.close(),Pt(t,()=>{ye(),Ve(e)})},r("#cdPay",b).onclick=()=>{b.close(),wa(t)},r("#cdOpen",b).onclick=()=>{b.close(),Ns(t)},r("#cdRemind",b).onclick=()=>$a(t),r("#cdDel",b)?.addEventListener("click",async()=>{if(!await J("Delete customer?",`Remove ${t.name}? Bills already issued keep their details.`,"Delete",!0))return;const h={id:t.id,deleted:!0,name:"Deleted customer",createdAt:t.createdAt};await A.put("customers",h),a.customers=a.customers.map(y=>y.id===t.id?h:y),b.close(),ye()})}function Ns(e){const t=R(`Opening balance — ${e.name}`,'<label>Amount the customer already owes you (₹)<input id="obA" type="number" inputmode="decimal" autofocus></label>','<button class="btn pri" id="obS">Add</button>');r("#obS",t).onclick=async()=>{const i=p.parsePaise(r("#obA",t).value);if(!i)return w("Enter an amount");const s={id:U(),customerId:e.id,at:Date.now(),amountPaise:i,type:"adjust",ref:"Old balance"};await A.put("khata",s),a.khata.push(s),t.close(),ye(),Ve(e.id)}}function wa(e){const t=Y(e.id);let i="cash";const s=R(`${S("receive")} — ${e.name}`,'<div id="rpB"></div>',`<button class="btn ok big" id="rpOk">✓ ${d(S("received"))}</button>`),o=()=>{const n=p.parsePaise(r("#rpA",s)?.value)??t;r("#rpB",s).innerHTML=`<p class="hint">Due: ${v(t)}</p>
+      <div class="paygrid" style="grid-template-columns:1fr 1fr">${["cash","upi"].map(l=>`<button data-m="${l}" class="${i===l?"on":""}">${d(oe(l))}</button>`).join("")}</div>
+      <label>Amount (₹)<input id="rpA" type="number" inputmode="decimal" value="${n>0?p.plain(n):""}"></label>
+      ${i==="upi"&&a.settings.upiVpa&&n>0?`<div class="upi-box"><div class="qr">${Oe(p.upiUri({vpa:a.settings.upiVpa,payeeName:a.settings.upiName,amountPaise:n,note:`${_().Udhaar} ${a.settings.shopName}`.slice(0,50)}))}</div><label style="text-align:left">UTR (optional)<input id="rpUtr" inputmode="numeric" maxlength="12"></label></div>`:""}`,s.querySelectorAll("[data-m]").forEach(l=>l.onclick=()=>{i=l.dataset.m,o()}),r("#rpA",s).onchange=o};o(),r("#rpOk",s).onclick=async()=>{const n=p.parsePaise(r("#rpA",s).value);if(!n)return w("Enter an amount");if(i==="cash"&&n>=p.LIMITS.CASH_269ST)return w("Cash of ₹2 lakh or more is not allowed (s.269ST)");const l=r("#rpUtr",s)?.value.trim()||"";if(l&&!p.validUtr(l))return w("UTR is 12 digits");const c={id:U(),customerId:e.id,at:Date.now(),amountPaise:-n,type:"payment",mode:i,utr:l,ref:l?`UTR ${l}`:""};await A.put("khata",c),a.khata.push(c),s.close(),w(`Received ${v(n)} from ${e.name}`),a.page==="khata"&&ye(),Ve(e.id)}}function Ke(){a.itemsTab??(a.itemsTab="items");const e=a.products.filter(t=>t.active!==!1&&t.promo&&!t.promo.off).length;return`<div class="seg pagetabs" role="tablist">${[["items","📦 "+S("nav.items")],...E()?[["grades","⚙ Material names"]]:[],["depts","🗂 Departments"],["offers",`🏷 Offers${e?" ("+e+")":""}`]].map(([t,i])=>`<button data-itab="${t}" role="tab" aria-selected="${a.itemsTab===t}" class="${a.itemsTab===t?"on":""}">${d(i)}</button>`).join("")}</div>`}function Ye(e){e.querySelectorAll("[data-itab]").forEach(t=>t.onclick=()=>{a.itemsTab=t.dataset.itab,X()})}function X(){const e=r("#page-items");if(a.itemsTab??(a.itemsTab="items"),(a.itemsTab==="stock"||!E()&&a.itemsTab==="grades")&&(a.itemsTab="items"),a.itemsTab==="grades")return L.renderGrades(e);if(a.itemsTab==="depts")return Rs(e);if(a.itemsTab==="offers")return Ls(e);const t=a.itemsFilter.toLowerCase(),i=t===":low",s=a.products.filter(n=>n.active!==!1&&(i?n.stock<=(n.lowStock||0):!t||n.name.toLowerCase().includes(t)||(n.barcode||"").includes(t)||(n.hsn||"").includes(t))).sort((n,l)=>n.name.localeCompare(l.name)),o=a.products.filter(n=>n.active!==!1&&n.stock<=(n.lowStock||0)).length;e.innerHTML=`${Ke()}<div class="toolbar"><input id="iq" type="search" placeholder="Search name, barcode or HSN" value="${i?"":d(a.itemsFilter)}">
+      <button class="btn${i?" pri":""}" id="iLow">Low stock (${o})</button>
+      ${E()?'<button class="btn pri" id="iNewMat">＋ Material</button>':""}<button class="btn${E()?"":" pri"}" id="iNew">＋ ${d(E()?"Other item":S("addItem"))}</button></div>
+    <div class="toolbar"><button class="btn sm" id="iMiracle">⬆ Import from Miracle / Excel</button><button class="btn sm ghost" id="iImp">${se("csv")}Import CSV</button><button class="btn sm ghost" id="iExp">${se()}Export CSV</button><button class="btn sm ghost" id="iTpl">CSV template</button><input type="file" id="iFile" accept=".csv,text/csv" hidden></div>
+    <div class="list">${s.map(n=>`<button class="li" data-i="${n.id}"><div class="grow"><div class="t1">${d(n.name)} ${n.localName?`<span class="hint">${d(n.localName)}</span>`:""}</div>
+      <div class="t2">${n.hsn?"HSN "+d(n.hsn)+" · ":""}${n.gstRate<0?'<b class="owes">GST not set</b>':"GST "+n.gstRate+"%"}${n.mrpPaise?" · MRP "+v(n.mrpPaise):""} · ${d(n.category||"")}${n.metal?` · ${L.kgm(n).toFixed(3)} kg/m`:""}</div>${p.promoStatus(n.promo,p.istDate(),n)==="active"?`<span class="offer">🏷 ${d(p.promoLabel(n.promo))}</span>`:""}</div>
+      <div style="text-align:right"><div class="num"><b>${v(n.pricePaise)}</b>${p.LOOSE_UNITS.has(n.unit)?"/"+te(n.unit):""}</div><span class="tag${n.stock<=(n.lowStock||0)?" low":""}">Stock ${Number((Number(n.stock)||0).toFixed(3))} ${te(n.unit)}</span></div></button>`).join("")||'<div class="empty">No items.</div>'}</div>`,Ye(e),r("#iq").oninput=n=>{a.itemsFilter=n.target.value,X(),r("#iq").focus(),r("#iq").setSelectionRange(99,99)},r("#iLow").onclick=()=>{a.itemsFilter=i?"":":low",X()},r("#iNew").onclick=()=>Ze({}),r("#iNewMat")?.addEventListener("click",()=>L.materialModal(null)),r("#iMiracle").onclick=()=>K("miracle")?L.importModal():w("Import from Miracle / Excel is not part of your plan. Ask your provider to turn it on."),e.querySelectorAll("[data-i]").forEach(n=>n.onclick=()=>{const l=a.products.find(c=>c.id===n.dataset.i);l.metal?L.materialModal(l):Ze(l)}),r("#iTpl").onclick=()=>Le("items-template.csv",p.toCsv(p.PRODUCT_CSV_HEADER,[["Toor Dal 1 kg","तूर दाल","8900000000024","0713","5","0","180","170","yes","PAC","20","5","Grocery"]])),r("#iExp").onclick=re("Item list import / export (CSV)",()=>Le(`items-${p.istDate()}.csv`,p.toCsv(p.PRODUCT_CSV_HEADER,a.products.filter(n=>n.active!==!1).map(n=>[n.name,n.localName,n.barcode,n.hsn,n.gstRate,n.cessRate||0,n.mrpPaise?p.plain(n.mrpPaise):"",p.plain(n.pricePaise),n.priceIncludesTax!==!1?"yes":"no",n.unit,n.stock,n.lowStock,n.category])))),r("#iImp").onclick=re("Item list import / export (CSV)",()=>r("#iFile").click()),r("#iFile").onchange=async n=>{const l=n.target.files[0];if(!l)return;const c=p.parseCsv(await l.text()),u=c.shift()?.map(y=>y.trim().toLowerCase())||[];if(!u.includes("name")||!u.includes("price"))return w("CSV needs at least name and price columns");let b=0;const h=[];for(const[y,I]of c.entries()){const P=Object.fromEntries(u.map((f,k)=>[f,I[k]])),{product:C,errors:T}=p.productFromRow(P);if(T.length){h.push(`Row ${y+2}: ${T.join(", ")}`);continue}const m=C.barcode&&a.products.find(f=>f.barcode===C.barcode),$={...m||{},...C,id:m?.id||U(),active:!0,editedAt:Date.now()};await A.put("products",$),a.products=a.products.filter(f=>f.id!==$.id).concat($),b++}X(),R("Import finished",`<p>${b} items saved.</p>${h.length?`<div class="alert warn">${h.slice(0,30).map(d).join("<br>")}</div>`:""}`)}}function Rs(e){const t=a.settings.regime==="regular",i=ke(),s=o=>a.products.filter(n=>n.active!==!1&&le(n.category,o.name)).length;e.innerHTML=`${Ke()}<div class="toolbar"><p class="hint grow">Departments group items on the register (the tabs above the item tiles) and give new items${t?" and department sales a default GST rate and HSN":" a home"}. Each item keeps its own GST rate.</p>
       <button class="btn pri" id="dNew">＋ New department</button></div>
-    <div class="list">${list.map((d, i) => `<div class="li dept-row"><button class="grow kopen" data-d="${esc(d.id)}">${avatar(d.name, d.name)}<span class="kinfo"><span class="t1">${esc(d.name)}${d.implicit ? ' <span class="tag">from items</span>' : ''}</span>
-        <span class="t2">${count(d)} item${count(d) === 1 ? '' : 's'}${reg ? ` · GST ${d.gstRate}%${d.hsn ? ' · HSN ' + esc(d.hsn) : ''}` : ''}</span></span></button>
-        ${d.implicit ? '' : `<button class="btn sm ghost" data-up="${i}" aria-label="Move up"${i ? '' : ' disabled'}>↑</button>`}</div>`).join('') || '<div class="empty">No departments yet.</div>'}</div>`;
-  bindItemsTabs(p);
-  $('#dNew').onclick = () => departmentModal({}, () => renderItems());
-  p.querySelectorAll('[data-d]').forEach(b => b.onclick = () => departmentModal(list.find(d => d.id === b.dataset.d), () => renderItems()));
-  p.querySelectorAll('[data-up]').forEach(b => b.onclick = async () => {
-    const saved = departments().filter(d => !d.implicit), i = Number(b.dataset.up); if (i < 1 || i >= saved.length) return;
-    [saved[i - 1], saved[i]] = [saved[i], saved[i - 1]];
-    S.departments = saved.map((d, k) => ({ id: d.id, name: d.name, gstRate: d.gstRate, hsn: d.hsn || '', order: k }));
-    await db.kvSet('departments', S.departments); renderItems();
-  });
-}
-function departmentModal(d, done) {
-  const reg = S.settings.regime === 'regular', isNew = !d.id || d.implicit;
-  const items = d.name ? S.products.filter(x => x.active !== false && sameDept(x.category, d.name)) : [];
-  const m = modal(isNew && !d.name ? 'New department' : 'Department', `
-    <label>Name<input id="dName" maxlength="30" value="${esc(d.name)}" placeholder="e.g. Grocery, Dairy, Snacks" autofocus></label>
-    ${reg ? `<div class="grid2"><label>Default GST rate<select id="dRate">${rateOptions(d.gstRate ?? 5)}</select></label>
-    <label>Default HSN (optional)<input id="dHsn" inputmode="numeric" maxlength="8" value="${esc(d.hsn)}"></label></div>
-    ${items.length ? `<label class="check"><input type="checkbox" id="dApply"> Also set this GST rate${' '}and HSN on all ${items.length} item${items.length > 1 ? 's' : ''} in this department</label>
-    <p class="hint">Only tick this if every item here really has the same HSN and rate — check with your CA.</p>` : ''}` : ''}
-    <div id="dErr"></div>`,
-    `${!isNew && !items.length ? '<button class="btn bad" id="dDel">Delete</button>' : ''}<span class="grow"></span><button class="btn pri" id="dSave">Save</button>`);
-  $('#dSave', m).onclick = async () => {
-    const rec = { id: isNew ? uid() : d.id, name: $('#dName', m).value.trim(), gstRate: reg ? Number($('#dRate', m).value) : (d.gstRate ?? 0), hsn: reg ? $('#dHsn', m).value.trim() : (d.hsn || ''), order: isNew ? S.departments.length : d.order };
-    const errs = C.departmentErrors(rec, S.departments);
-    $('#dErr', m).innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join(''); if (errs.length) return;
-    const oldName = d.name;
-    S.departments = S.departments.filter(x => x.id !== rec.id).concat(rec).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    const writes = [{ store: 'kv', value: { key: 'departments', value: S.departments } }];
-    const apply = $('#dApply', m)?.checked;
-    for (const x of S.products) {
-      if (x.active === false || !oldName || !sameDept(x.category, oldName)) continue;
-      const upd = { ...x, editedAt: Date.now(), category: rec.name, ...(apply ? { gstRate: rec.gstRate, ...(rec.hsn ? { hsn: rec.hsn } : {}) } : {}) };
-      if (upd.category !== x.category || apply) writes.push({ store: 'products', value: upd });
-    }
-    await db.writeAll(writes);
-    for (const w of writes.slice(1)) S.products = S.products.map(x => x.id === w.value.id ? w.value : x);
-    m.close(); toast('Saved'); done?.();
-  };
-  $('#dDel', m)?.addEventListener('click', async () => {
-    S.departments = S.departments.filter(x => x.id !== d.id); await db.kvSet('departments', S.departments); m.close(); done?.();
-  });
-}
-function renderOffers(p) {
-  const today = C.istDate();
-  const withOffer = S.products.filter(x => x.active !== false && x.promo).sort((a, b) => a.name.localeCompare(b.name));
-  const chip = st => ({ active: '<span class="chip">On</span>', scheduled: '<span class="chip off">Starts later</span>', expired: '<span class="tag">Ended</span>', off: '<span class="tag">Paused</span>', invalid: '<span class="tag low">Check</span>' })[st];
-  p.innerHTML = `${itemsTabs()}<div class="toolbar"><p class="hint grow">Offers apply automatically at the counter and print on the bill. The saving is a discount, so GST is charged on the lower amount.</p>
+    <div class="list">${i.map((o,n)=>`<div class="li dept-row"><button class="grow kopen" data-d="${d(o.id)}">${_e(o.name,o.name)}<span class="kinfo"><span class="t1">${d(o.name)}${o.implicit?' <span class="tag">from items</span>':""}</span>
+        <span class="t2">${s(o)} item${s(o)===1?"":"s"}${t?` · GST ${o.gstRate}%${o.hsn?" · HSN "+d(o.hsn):""}`:""}</span></span></button>
+        ${o.implicit?"":`<button class="btn sm ghost" data-up="${n}" aria-label="Move up"${n?"":" disabled"}>↑</button>`}</div>`).join("")||'<div class="empty">No departments yet.</div>'}</div>`,Ye(e),r("#dNew").onclick=()=>Mt({},()=>X()),e.querySelectorAll("[data-d]").forEach(o=>o.onclick=()=>Mt(i.find(n=>n.id===o.dataset.d),()=>X())),e.querySelectorAll("[data-up]").forEach(o=>o.onclick=async()=>{const n=ke().filter(c=>!c.implicit),l=Number(o.dataset.up);l<1||l>=n.length||([n[l-1],n[l]]=[n[l],n[l-1]],a.departments=n.map((c,u)=>({id:c.id,name:c.name,gstRate:c.gstRate,hsn:c.hsn||"",order:u})),await A.kvSet("departments",a.departments),X())})}function Mt(e,t){const i=a.settings.regime==="regular",s=!e.id||e.implicit,o=e.name?a.products.filter(l=>l.active!==!1&&le(l.category,e.name)):[],n=R(s&&!e.name?"New department":"Department",`
+    <label>Name<input id="dName" maxlength="30" value="${d(e.name)}" placeholder="e.g. Grocery, Dairy, Snacks" autofocus></label>
+    ${i?`<div class="grid2"><label>Default GST rate<select id="dRate">${Be(e.gstRate??5)}</select></label>
+    <label>Default HSN (optional)<input id="dHsn" inputmode="numeric" maxlength="8" value="${d(e.hsn)}"></label></div>
+    ${o.length?`<label class="check"><input type="checkbox" id="dApply"> Also set this GST rate and HSN on all ${o.length} item${o.length>1?"s":""} in this department</label>
+    <p class="hint">Only tick this if every item here really has the same HSN and rate — check with your CA.</p>`:""}`:""}
+    <div id="dErr"></div>`,`${!s&&!o.length?'<button class="btn bad" id="dDel">Delete</button>':""}<span class="grow"></span><button class="btn pri" id="dSave">Save</button>`);r("#dSave",n).onclick=async()=>{const l={id:s?U():e.id,name:r("#dName",n).value.trim(),gstRate:i?Number(r("#dRate",n).value):e.gstRate??0,hsn:i?r("#dHsn",n).value.trim():e.hsn||"",order:s?a.departments.length:e.order},c=p.departmentErrors(l,a.departments);if(r("#dErr",n).innerHTML=c.map(y=>`<div class="alert bad">${d(y)}</div>`).join(""),c.length)return;const u=e.name;a.departments=a.departments.filter(y=>y.id!==l.id).concat(l).sort((y,I)=>(y.order??0)-(I.order??0));const b=[{store:"kv",value:{key:"departments",value:a.departments}}],h=r("#dApply",n)?.checked;for(const y of a.products){if(y.active===!1||!u||!le(y.category,u))continue;const I={...y,editedAt:Date.now(),category:l.name,...h?{gstRate:l.gstRate,...l.hsn?{hsn:l.hsn}:{}}:{}};(I.category!==y.category||h)&&b.push({store:"products",value:I})}await A.writeAll(b);for(const y of b.slice(1))a.products=a.products.map(I=>I.id===y.value.id?y.value:I);n.close(),w("Saved"),t?.()},r("#dDel",n)?.addEventListener("click",async()=>{a.departments=a.departments.filter(l=>l.id!==e.id),await A.kvSet("departments",a.departments),n.close(),t?.()})}function Ls(e){const t=p.istDate(),i=a.products.filter(o=>o.active!==!1&&o.promo).sort((o,n)=>o.name.localeCompare(n.name)),s=o=>({active:'<span class="chip">On</span>',scheduled:'<span class="chip off">Starts later</span>',expired:'<span class="tag">Ended</span>',off:'<span class="tag">Paused</span>',invalid:'<span class="tag low">Check</span>'})[o];e.innerHTML=`${Ke()}<div class="toolbar"><p class="hint grow">Offers apply automatically at the counter and print on the bill. The saving is a discount, so GST is charged on the lower amount.</p>
       <button class="btn pri" id="oNew">＋ New offer</button></div>
-    <div class="list">${withOffer.map(x => `<button class="li" data-o="${x.id}"><div class="grow"><div class="t1">${esc(x.name)}</div>
-      <div class="t2">🏷 ${esc(C.promoLabel(x.promo))} · ${money(x.pricePaise)}${x.promo.from || x.promo.to ? ` · ${x.promo.from ? esc(x.promo.from) : '…'} to ${x.promo.to ? esc(x.promo.to) : '…'}` : ''}</div></div>${chip(C.promoStatus(x.promo, today, x))}</button>`).join('')
-      || '<div class="empty"><div class="empty-icon">🏷</div><b>No offers yet</b><span class="hint">Example: Buy 2 get 1 free on biscuits, or ₹5 off each on oil this week.</span></div>'}</div>`;
-  bindItemsTabs(p);
-  p.querySelectorAll('[data-o]').forEach(b => b.onclick = () => offerModal(S.products.find(x => x.id === b.dataset.o)));
-  $('#oNew').onclick = () => {
-    const items = S.products.filter(x => x.active !== false).sort((a, b) => a.name.localeCompare(b.name));
-    if (!items.length) return toast('Add items first');
-    const m = modal('Offer on which item?', `<input id="opq" type="search" placeholder="Search item" autofocus><div class="list" id="opl" style="margin-top:10px"></div>`);
-    const draw = () => { const q = $('#opq', m).value.toLowerCase(); $('#opl', m).innerHTML = items.filter(x => !q || x.name.toLowerCase().includes(q)).slice(0, 60).map(x => `<button class="li" data-op="${x.id}"><div class="grow"><div class="t1">${esc(x.name)}</div><div class="t2">${money(x.pricePaise)}${x.promo ? ' · has an offer' : ''}</div></div>›</button>`).join(''); $('#opl', m).querySelectorAll('[data-op]').forEach(b => b.onclick = () => { m.close(); offerModal(items.find(x => x.id === b.dataset.op)); }); };
-    $('#opq', m).oninput = draw; draw();
-  };
-}
-function offerModal(pr) {
-  const o = pr.promo || { kind: C.LOOSE_UNITS.has(pr.unit) ? 'price_off' : 'bxgy', buyQty: 2, getQty: 1 };
-  const loose = C.LOOSE_UNITS.has(pr.unit);
-  const m = modal(`Offer · ${pr.name}`, `<p class="hint">Price ${money(pr.pricePaise)}${loose ? '/' + unitShort(pr.unit) : ''}${pr.mrpPaise ? ` · MRP ${money(pr.mrpPaise)}` : ''}</p>
-    <label>Offer type<select id="oKind">${Object.entries(C.PROMO_KINDS).filter(([k]) => !loose || k === 'price_off').map(([k, l]) => `<option value="${k}"${o.kind === k ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
-    <div class="grid2"><label id="oBuyL">Buy (quantity)<input id="oBuy" type="number" inputmode="numeric" min="1" max="50" value="${o.buyQty ?? 2}"></label>
-    <label id="oGetL">Get free<input id="oGet" type="number" inputmode="numeric" min="1" max="20" value="${o.getQty ?? 1}"></label>
-    <label id="oSaveL">Save (₹)<input id="oSave" type="number" inputmode="decimal" step="0.01" min="0" value="${o.savePaise ? C.plain(o.savePaise) : ''}"></label></div>
-    <div class="grid2"><label>Starts (optional)<input id="oFrom" type="date" value="${esc(o.from || '')}"></label><label>Ends (optional)<input id="oTo" type="date" value="${esc(o.to || '')}"></label></div>
-    <label class="check"><input type="checkbox" id="oOff"${o.off ? ' checked' : ''}> Pause this offer</label>
-    <div class="alert ok" id="oPrev"></div><div id="oErr"></div>`,
-    `${pr.promo ? '<button class="btn bad" id="oDel">Remove offer</button>' : ''}<span class="grow"></span><button class="btn pri" id="oSaveBtn">Save offer</button>`);
-  const read = () => {
-    const kind = $('#oKind', m).value, n = id => Number($(id, m).value);
-    const r = { kind, from: $('#oFrom', m).value || '', to: $('#oTo', m).value || '', off: $('#oOff', m).checked };
-    if (kind !== 'price_off') r.buyQty = Math.trunc(n('#oBuy'));
-    if (kind === 'bxgy') r.getQty = Math.trunc(n('#oGet'));
-    if (kind !== 'bxgy') r.savePaise = C.parsePaise($('#oSave', m).value) ?? 0;
-    if (!r.from) delete r.from; if (!r.to) delete r.to; if (!r.off) delete r.off;
-    return r;
-  };
-  const show = () => {
-    const k = $('#oKind', m).value;
-    $('#oBuyL', m).hidden = k === 'price_off'; $('#oGetL', m).hidden = k !== 'bxgy'; $('#oSaveL', m).hidden = k === 'bxgy';
-    const r = read(), errs = C.promoErrors(r, pr);
-    const eg = k === 'price_off' ? (loose ? 1 : 1) : k === 'bxgy' ? r.buyQty + r.getQty : r.buyQty;
-    $('#oPrev', m).hidden = !!errs.length;
-    if (!errs.length) { const save = C.promoSaving(r, { qty: eg, pricePaise: pr.pricePaise, unit: pr.unit }); $('#oPrev', m).textContent = `🏷 ${C.promoLabel(r)} — customer buying ${fmtQty(eg, pr.unit)} pays ${money(Math.round(eg * pr.pricePaise) - save)} instead of ${money(Math.round(eg * pr.pricePaise))}.`; }
-  };
-  m.querySelectorAll('input,select').forEach(el => { el.addEventListener('input', show); el.addEventListener('change', show); }); show();
-  const save = async promo => {
-    const rec = { ...pr, editedAt: Date.now() }; if (promo) rec.promo = promo; else delete rec.promo;
-    await db.put('products', rec); S.products = S.products.map(x => x.id === rec.id ? rec : x);
-    m.close(); toast(promo ? 'Offer saved' : 'Offer removed'); if (S.page === 'items') renderItems(); else if (S.page === 'bill') renderCart();
-  };
-  $('#oSaveBtn', m).onclick = () => { const r = read(), errs = C.promoErrors(r, pr); $('#oErr', m).innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join(''); if (!errs.length) save(r); };
-  $('#oDel', m)?.addEventListener('click', () => save(null));
-}
-function productModal(pr) {
-  if (blockedByLock()) return;
-  const isNew = !pr.id, reg = S.settings.regime === 'regular';
-  const m = modal(isNew ? t('addItem') : 'Edit item', `
-    <label>Item name<input id="pName" maxlength="80" value="${esc(pr.name)}" autofocus></label>
-    <div class="grid2"><label>Local name (Hindi/Gujarati…)<input id="pLocal" maxlength="60" value="${esc(pr.localName)}"></label>
-    <label>Barcode<input id="pBar" inputmode="numeric" maxlength="30" value="${esc(pr.barcode)}"></label></div>
-    <div class="grid2"><label>Sold by (unit)<select id="pUnit">${unitOptions(pr.unit || 'PCS')}</select></label>
-    <label>Department<input id="pCat" list="catList" maxlength="30" value="${esc(pr.category || 'General')}"><datalist id="catList">${departments().map(d => `<option value="${esc(d.name)}">`).join('')}</datalist></label></div>
-    <div class="grid2"><label>Selling price (₹ per unit)<input id="pPrice" type="number" inputmode="decimal" step="0.01" value="${pr.pricePaise != null ? C.plain(pr.pricePaise) : ''}"></label>
-    <label>MRP (₹, for packed goods)<input id="pMrp" type="number" inputmode="decimal" step="0.01" value="${pr.mrpPaise ? C.plain(pr.mrpPaise) : ''}"></label></div>
-    ${reg ? `<div class="grid2"><label>GST rate<select id="pRate">${rateOptions(pr.gstRate ?? 5)}</select></label>
-    <label>HSN code${S.settings.turnoverAbove5Cr ? ' (6 digits)' : ' (4+ digits)'}<input id="pHsn" inputmode="numeric" maxlength="8" value="${esc(pr.hsn)}"></label></div>
-    <div class="grid2"><label>Price includes GST?<select id="pInc"><option value="1"${pr.priceIncludesTax !== false ? ' selected' : ''}>Yes (normal for shops / MRP)</option><option value="0"${pr.priceIncludesTax === false ? ' selected' : ''}>No, add GST on top</option></select></label>
-    <label>Compensation cess % (usually 0)<input id="pCess" type="number" inputmode="decimal" step="0.01" value="${pr.cessRate || 0}"></label></div>`
-    : `<label>HSN code (optional)<input id="pHsn" inputmode="numeric" maxlength="8" value="${esc(pr.hsn)}"></label>`}
-    <div class="grid2"><label>Stock in hand<input id="pStock" type="number" inputmode="decimal" step="0.001" value="${pr.stock ?? 0}"></label>
-    <label>Alert when stock below<input id="pLow" type="number" inputmode="decimal" step="0.001" value="${pr.lowStock ?? 0}"></label></div>
-    <p class="hint">Check HSN and GST rate with your CA — GST 2.0 slabs are 0 / 5 / 18 / 40 % (3 % gold/silver).</p><div id="pErr"></div>`,
-    `${isNew ? '' : '<button class="btn bad" id="pDel">Delete</button><button class="btn" id="pOffer">🏷 ' + (pr.promo ? 'Edit offer' : 'Add offer') + '</button>'}<span class="grow"></span><button class="btn pri" id="pSave">Save</button>`);
-  // A new item picks up its department's GST rate and HSN (only while those fields are still untouched).
-  let touched = false; ['#pRate', '#pHsn'].forEach(id => $(id, m)?.addEventListener('input', () => { touched = true; }));
-  $('#pCat', m).addEventListener('change', () => {
-    if (!isNew || touched) return;
-    const d = departments().find(x => sameDept(x.name, $('#pCat', m).value)); if (!d || d.implicit) return;
-    if ($('#pRate', m)) $('#pRate', m).value = String(d.gstRate);
-    if (d.hsn && $('#pHsn', m)) $('#pHsn', m).value = d.hsn;
-  });
-  $('#pOffer', m)?.addEventListener('click', () => { m.close(); offerModal(S.products.find(x => x.id === pr.id) || pr); });
-  $('#pSave', m).onclick = async () => {
-    const v = id => $(id, m)?.value.trim() ?? '';
-    const rec = { ...pr, editedAt: Date.now(), id: pr.id || uid(), name: v('#pName'), localName: v('#pLocal'), barcode: v('#pBar'), unit: v('#pUnit'), category: v('#pCat') || 'General',
-      pricePaise: C.parsePaise(v('#pPrice')), mrpPaise: v('#pMrp') ? C.parsePaise(v('#pMrp')) : null, hsn: v('#pHsn'),
-      gstRate: reg ? Number(v('#pRate')) : (pr.gstRate ?? 0), priceIncludesTax: reg ? v('#pInc') === '1' : true, cessRate: reg ? Number(v('#pCess') || 0) : 0,
-      stock: Number(v('#pStock') || 0), lowStock: Number(v('#pLow') || 0), active: true };
-    const errs = [];
-    if (!rec.name) errs.push('Enter the item name.');
-    if (rec.pricePaise == null) errs.push('Enter a valid selling price.');
-    if (v('#pMrp') && rec.mrpPaise == null) errs.push('MRP is not a valid amount.');
-    if (rec.hsn && !C.validHsn(rec.hsn)) errs.push('HSN code must be 4, 6 or 8 digits.');
-    if (reg && S.settings.turnoverAbove5Cr && rec.hsn.length < 6) errs.push('Turnover above ₹5 crore: 6-digit HSN is required.');
-    if (rec.mrpPaise && rec.pricePaise != null && C.inclusiveUnitPrice(rec, S.settings.regime) > rec.mrpPaise) errs.push('Selling price (with GST) cannot be above MRP — Legal Metrology rules.');
-    if (!(rec.cessRate >= 0 && rec.cessRate <= 300)) errs.push('Cess % looks wrong.');
-    if (rec.barcode && S.products.some(x => x.id !== rec.id && x.active !== false && x.barcode === rec.barcode)) errs.push('Another item already has this barcode.');
-    $('#pErr', m).innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join('');
-    if (errs.length) return;
-    await db.put('products', rec); S.products = S.products.filter(x => x.id !== rec.id).concat(rec);
-    m.close(); toast('Saved'); if (S.page === 'items') renderItems(); else if (S.page === 'bill') { renderGrid(); if (isNew && rec.barcode) addProduct(rec); }
-  };
-  $('#pDel', m)?.addEventListener('click', async () => {
-    if (!await confirmBox('Delete item?', `Remove ${pr.name} from the item list? Past bills are not changed.`, 'Delete', true)) return;
-    const rec = { ...pr, active: false, editedAt: Date.now() }; await db.put('products', rec); S.products = S.products.map(x => x.id === pr.id ? rec : x); m.close(); renderItems();
-  });
-}
-
-/* ================= reports ================= */
-function renderReports() {
-  const today = C.istDate();
-  S.range ||= { from: today, to: today };
-  if (!can('reports')) S.range = { from: today, to: today };
-  const { from, to } = S.range;
-  const sales = S.sales.filter(s => C.inRange(s.at, from, to));
-  const cns = S.creditNotes.filter(c => C.inRange(c.at, from, to));
-  const sum = C.salesSummary(sales, cns);
-  const kPay = S.khata.filter(k => k.type === 'payment' && C.inRange(k.at, from, to));
-  const kByMode = kPay.reduce((a, k) => (a[k.mode] = (a[k.mode] || 0) - k.amountPaise, a), {});
-  const udhaarGiven = S.khata.filter(k => k.type === 'sale' && C.inRange(k.at, from, to)).reduce((a, k) => a + k.amountPaise, 0);
-  const cashRefunds = cns.filter(c => c.refundMode === 'Cash' && c.status !== 'cancelled').reduce((a, c) => a + c.totals.grandTotal, 0);
-  const expectedCash = (sum.modes.cash || 0) + (kByMode.cash || 0) - cashRefunds;
-  const reg = S.settings.regime === 'regular';
-  const allByRate = new Map();
-  for (const s of sales.filter(x => x.status !== 'cancelled')) for (const r of s.bill.byRate) { const e = allByRate.get(r.rate) || { rate: r.rate, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0 }; for (const k of ['taxable', 'cgst', 'sgst', 'igst', 'cess']) e[k] += r[k]; allByRate.set(r.rate, e); }
-  const items = C.itemSummary(sales).slice(0, 15);
-  const p = $('#page-reports');
-  p.innerHTML = `<div class="toolbar">
-      <button class="btn sm${from === today && to === today ? ' pri' : ''}" data-rg="today">${esc(t('today'))}</button>
-      <button class="btn sm" data-rg="month">${lockTag('reports')}This month</button><button class="btn sm" data-rg="lastmonth">${lockTag('reports')}Last month</button>
-      <input type="date" id="rFrom" value="${from}"><input type="date" id="rTo" value="${to}"></div>
+    <div class="list">${i.map(o=>`<button class="li" data-o="${o.id}"><div class="grow"><div class="t1">${d(o.name)}</div>
+      <div class="t2">🏷 ${d(p.promoLabel(o.promo))} · ${v(o.pricePaise)}${o.promo.from||o.promo.to?` · ${o.promo.from?d(o.promo.from):"…"} to ${o.promo.to?d(o.promo.to):"…"}`:""}</div></div>${s(p.promoStatus(o.promo,t,o))}</button>`).join("")||'<div class="empty"><div class="empty-icon">🏷</div><b>No offers yet</b><span class="hint">Example: Buy 2 get 1 free on biscuits, or ₹5 off each on oil this week.</span></div>'}</div>`,Ye(e),e.querySelectorAll("[data-o]").forEach(o=>o.onclick=()=>Et(a.products.find(n=>n.id===o.dataset.o))),r("#oNew").onclick=()=>{const o=a.products.filter(c=>c.active!==!1).sort((c,u)=>c.name.localeCompare(u.name));if(!o.length)return w("Add items first");const n=R("Offer on which item?",'<input id="opq" type="search" placeholder="Search item" autofocus><div class="list" id="opl" style="margin-top:10px"></div>'),l=()=>{const c=r("#opq",n).value.toLowerCase();r("#opl",n).innerHTML=o.filter(u=>!c||u.name.toLowerCase().includes(c)).slice(0,60).map(u=>`<button class="li" data-op="${u.id}"><div class="grow"><div class="t1">${d(u.name)}</div><div class="t2">${v(u.pricePaise)}${u.promo?" · has an offer":""}</div></div>›</button>`).join(""),r("#opl",n).querySelectorAll("[data-op]").forEach(u=>u.onclick=()=>{n.close(),Et(o.find(b=>b.id===u.dataset.op))})};r("#opq",n).oninput=l,l()}}function Et(e){const t=e.promo||{kind:p.LOOSE_UNITS.has(e.unit)?"price_off":"bxgy",buyQty:2,getQty:1},i=p.LOOSE_UNITS.has(e.unit),s=R(`Offer · ${e.name}`,`<p class="hint">Price ${v(e.pricePaise)}${i?"/"+te(e.unit):""}${e.mrpPaise?` · MRP ${v(e.mrpPaise)}`:""}</p>
+    <label>Offer type<select id="oKind">${Object.entries(p.PROMO_KINDS).filter(([c])=>!i||c==="price_off").map(([c,u])=>`<option value="${c}"${t.kind===c?" selected":""}>${d(u)}</option>`).join("")}</select></label>
+    <div class="grid2"><label id="oBuyL">Buy (quantity)<input id="oBuy" type="number" inputmode="numeric" min="1" max="50" value="${t.buyQty??2}"></label>
+    <label id="oGetL">Get free<input id="oGet" type="number" inputmode="numeric" min="1" max="20" value="${t.getQty??1}"></label>
+    <label id="oSaveL">Save (₹)<input id="oSave" type="number" inputmode="decimal" step="0.01" min="0" value="${t.savePaise?p.plain(t.savePaise):""}"></label></div>
+    <div class="grid2"><label>Starts (optional)<input id="oFrom" type="date" value="${d(t.from||"")}"></label><label>Ends (optional)<input id="oTo" type="date" value="${d(t.to||"")}"></label></div>
+    <label class="check"><input type="checkbox" id="oOff"${t.off?" checked":""}> Pause this offer</label>
+    <div class="alert ok" id="oPrev"></div><div id="oErr"></div>`,`${e.promo?'<button class="btn bad" id="oDel">Remove offer</button>':""}<span class="grow"></span><button class="btn pri" id="oSaveBtn">Save offer</button>`),o=()=>{const c=r("#oKind",s).value,u=h=>Number(r(h,s).value),b={kind:c,from:r("#oFrom",s).value||"",to:r("#oTo",s).value||"",off:r("#oOff",s).checked};return c!=="price_off"&&(b.buyQty=Math.trunc(u("#oBuy"))),c==="bxgy"&&(b.getQty=Math.trunc(u("#oGet"))),c!=="bxgy"&&(b.savePaise=p.parsePaise(r("#oSave",s).value)??0),b.from||delete b.from,b.to||delete b.to,b.off||delete b.off,b},n=()=>{const c=r("#oKind",s).value;r("#oBuyL",s).hidden=c==="price_off",r("#oGetL",s).hidden=c!=="bxgy",r("#oSaveL",s).hidden=c==="bxgy";const u=o(),b=p.promoErrors(u,e),h=c==="price_off"?1:c==="bxgy"?u.buyQty+u.getQty:u.buyQty;if(r("#oPrev",s).hidden=!!b.length,!b.length){const y=p.promoSaving(u,{qty:h,pricePaise:e.pricePaise,unit:e.unit});r("#oPrev",s).textContent=`🏷 ${p.promoLabel(u)} — customer buying ${ae(h,e.unit)} pays ${v(Math.round(h*e.pricePaise)-y)} instead of ${v(Math.round(h*e.pricePaise))}.`}};s.querySelectorAll("input,select").forEach(c=>{c.addEventListener("input",n),c.addEventListener("change",n)}),n();const l=async c=>{const u={...e,editedAt:Date.now()};c?u.promo=c:delete u.promo,await A.put("products",u),a.products=a.products.map(b=>b.id===u.id?u:b),s.close(),w(c?"Offer saved":"Offer removed"),a.page==="items"?X():a.page==="bill"&&Q()};r("#oSaveBtn",s).onclick=()=>{const c=o(),u=p.promoErrors(c,e);r("#oErr",s).innerHTML=u.map(b=>`<div class="alert bad">${d(b)}</div>`).join(""),u.length||l(c)},r("#oDel",s)?.addEventListener("click",()=>l(null))}function Ze(e){if(ht())return;const t=!e.id,i=a.settings.regime==="regular",s=R(t?S("addItem"):"Edit item",`
+    <label>Item name<input id="pName" maxlength="80" value="${d(e.name)}" autofocus></label>
+    <div class="grid2"><label>Local name (Hindi/Gujarati…)<input id="pLocal" maxlength="60" value="${d(e.localName)}"></label>
+    <label>Barcode<input id="pBar" inputmode="numeric" maxlength="30" value="${d(e.barcode)}"></label></div>
+    <div class="grid2"><label>Sold by (unit)<select id="pUnit">${Va(e.unit||"PCS")}</select></label>
+    <label>Department<input id="pCat" list="catList" maxlength="30" value="${d(e.category||"General")}"><datalist id="catList">${ke().map(n=>`<option value="${d(n.name)}">`).join("")}</datalist></label></div>
+    <div class="grid2"><label>Selling price (₹ per unit)<input id="pPrice" type="number" inputmode="decimal" step="0.01" value="${e.pricePaise!=null?p.plain(e.pricePaise):""}"></label>
+    <label>MRP (₹, for packed goods)<input id="pMrp" type="number" inputmode="decimal" step="0.01" value="${e.mrpPaise?p.plain(e.mrpPaise):""}"></label></div>
+    ${i?`<div class="grid2"><label>GST rate<select id="pRate">${Be(e.gstRate??5)}</select></label>
+    <label>HSN code${a.settings.turnoverAbove5Cr?" (6 digits)":" (4+ digits)"}<input id="pHsn" inputmode="numeric" maxlength="8" value="${d(e.hsn)}"></label></div>
+    <div class="grid2"><label>Price includes GST?<select id="pInc"><option value="1"${e.priceIncludesTax!==!1?" selected":""}>Yes (normal for shops / MRP)</option><option value="0"${e.priceIncludesTax===!1?" selected":""}>No, add GST on top</option></select></label>
+    <label>Compensation cess % (usually 0)<input id="pCess" type="number" inputmode="decimal" step="0.01" value="${e.cessRate||0}"></label></div>`:`<label>HSN code (optional)<input id="pHsn" inputmode="numeric" maxlength="8" value="${d(e.hsn)}"></label>`}
+    <div class="grid2"><label>Stock in hand<input id="pStock" type="number" inputmode="decimal" step="0.001" value="${e.stock??0}"></label>
+    <label>Alert when stock below<input id="pLow" type="number" inputmode="decimal" step="0.001" value="${e.lowStock??0}"></label></div>
+    <p class="hint">Check HSN and GST rate with your CA — GST 2.0 slabs are 0 / 5 / 18 / 40 % (3 % gold/silver).</p><div id="pErr"></div>`,`${t?"":'<button class="btn bad" id="pDel">Delete</button><button class="btn" id="pOffer">🏷 '+(e.promo?"Edit offer":"Add offer")+"</button>"}<span class="grow"></span><button class="btn pri" id="pSave">Save</button>`);let o=!1;["#pRate","#pHsn"].forEach(n=>r(n,s)?.addEventListener("input",()=>{o=!0})),r("#pCat",s).addEventListener("change",()=>{if(!t||o)return;const n=ke().find(l=>le(l.name,r("#pCat",s).value));!n||n.implicit||(r("#pRate",s)&&(r("#pRate",s).value=String(n.gstRate)),n.hsn&&r("#pHsn",s)&&(r("#pHsn",s).value=n.hsn))}),r("#pOffer",s)?.addEventListener("click",()=>{s.close(),Et(a.products.find(n=>n.id===e.id)||e)}),r("#pSave",s).onclick=async()=>{const n=u=>r(u,s)?.value.trim()??"",l={...e,editedAt:Date.now(),id:e.id||U(),name:n("#pName"),localName:n("#pLocal"),barcode:n("#pBar"),unit:n("#pUnit"),category:n("#pCat")||"General",pricePaise:p.parsePaise(n("#pPrice")),mrpPaise:n("#pMrp")?p.parsePaise(n("#pMrp")):null,hsn:n("#pHsn"),gstRate:i?Number(n("#pRate")):e.gstRate??0,priceIncludesTax:i?n("#pInc")==="1":!0,cessRate:i?Number(n("#pCess")||0):0,stock:Number(n("#pStock")||0),lowStock:Number(n("#pLow")||0),active:!0},c=[];l.name||c.push("Enter the item name."),l.pricePaise==null&&c.push("Enter a valid selling price."),n("#pMrp")&&l.mrpPaise==null&&c.push("MRP is not a valid amount."),l.hsn&&!p.validHsn(l.hsn)&&c.push("HSN code must be 4, 6 or 8 digits."),i&&a.settings.turnoverAbove5Cr&&l.hsn.length<6&&c.push("Turnover above ₹5 crore: 6-digit HSN is required."),l.mrpPaise&&l.pricePaise!=null&&p.inclusiveUnitPrice(l,a.settings.regime)>l.mrpPaise&&c.push("Selling price (with GST) cannot be above MRP — Legal Metrology rules."),l.cessRate>=0&&l.cessRate<=300||c.push("Cess % looks wrong."),l.barcode&&a.products.some(u=>u.id!==l.id&&u.active!==!1&&u.barcode===l.barcode)&&c.push("Another item already has this barcode."),r("#pErr",s).innerHTML=c.map(u=>`<div class="alert bad">${d(u)}</div>`).join(""),!c.length&&(await A.put("products",l),a.products=a.products.filter(u=>u.id!==l.id).concat(l),s.close(),w("Saved"),a.page==="items"?X():a.page==="bill"&&(Se(),t&&l.barcode&&ge(l)))},r("#pDel",s)?.addEventListener("click",async()=>{if(!await J("Delete item?",`Remove ${e.name} from the item list? Past bills are not changed.`,"Delete",!0))return;const n={...e,active:!1,editedAt:Date.now()};await A.put("products",n),a.products=a.products.map(l=>l.id===e.id?n:l),s.close(),X()})}function xe(){const e=p.istDate();a.range||(a.range={from:e,to:e}),K("reports")||(a.range={from:e,to:e});const{from:t,to:i}=a.range,s=a.sales.filter(m=>p.inRange(m.at,t,i)),o=a.creditNotes.filter(m=>p.inRange(m.at,t,i)),n=p.salesSummary(s,o),l=a.khata.filter(m=>m.type==="payment"&&p.inRange(m.at,t,i)),c=l.reduce((m,$)=>(m[$.mode]=(m[$.mode]||0)-$.amountPaise,m),{}),u=a.khata.filter(m=>m.type==="sale"&&p.inRange(m.at,t,i)).reduce((m,$)=>m+$.amountPaise,0),b=o.filter(m=>m.refundMode==="Cash"&&m.status!=="cancelled").reduce((m,$)=>m+$.totals.grandTotal,0),h=(n.modes.cash||0)+(c.cash||0)-b,y=a.settings.regime==="regular",I=new Map;for(const m of s.filter($=>$.status!=="cancelled"))for(const $ of m.bill.byRate){const f=I.get($.rate)||{rate:$.rate,taxable:0,cgst:0,sgst:0,igst:0,cess:0};for(const k of["taxable","cgst","sgst","igst","cess"])f[k]+=$[k];I.set($.rate,f)}const P=p.itemSummary(s).slice(0,15),C=r("#page-reports");C.innerHTML=`<div class="toolbar">
+      <button class="btn sm${t===e&&i===e?" pri":""}" data-rg="today">${d(S("today"))}</button>
+      <button class="btn sm" data-rg="month">${se("reports")}This month</button><button class="btn sm" data-rg="lastmonth">${se("reports")}Last month</button>
+      <input type="date" id="rFrom" value="${t}"><input type="date" id="rTo" value="${i}"></div>
     <div class="stats">
-      <div class="stat"><span>Net sales</span><b class="num">${money(sum.net)}</b></div>
-      <div class="stat"><span>Bills</span><b>${sum.count}${sum.cancelled ? ` <small class="hint">(${sum.cancelled} cancelled)</small>` : ''}</b></div>
-      ${['cash', 'upi', 'card', 'udhaar'].map(k => `<div class="stat"><span>${esc(MODE_LABEL(k))}</span><b class="num">${money(sum.modes[k] || 0)}</b></div>`).join('')}
-      <div class="stat"><span>${W().Udhaar} collected</span><b class="num clear">${money(-kPay.reduce((a, k) => a + k.amountPaise, 0))}</b></div>
-      <div class="stat"><span>Returns (credit notes)</span><b class="num">${money(sum.refunds)}</b></div>
+      <div class="stat"><span>Net sales</span><b class="num">${v(n.net)}</b></div>
+      <div class="stat"><span>Bills</span><b>${n.count}${n.cancelled?` <small class="hint">(${n.cancelled} cancelled)</small>`:""}</b></div>
+      ${["cash","upi","card","udhaar"].map(m=>`<div class="stat"><span>${d(oe(m))}</span><b class="num">${v(n.modes[m]||0)}</b></div>`).join("")}
+      <div class="stat"><span>${_().Udhaar} collected</span><b class="num clear">${v(-l.reduce((m,$)=>m+$.amountPaise,0))}</b></div>
+      <div class="stat"><span>Returns (credit notes)</span><b class="num">${v(n.refunds)}</b></div>
     </div>
     <div class="card section"><h2>Cash in drawer</h2>
-      <p class="num">Expected cash: <b>${money(expectedCash)}</b> <span class="hint">(cash sales ${money(sum.modes.cash || 0)} + ${W().udhaar} collected in cash ${money(kByMode.cash || 0)} − cash refunds ${money(cashRefunds)}; add your opening cash)</span></p>
-      ${from === to ? `<div class="row"><input id="dcCount" type="number" inputmode="decimal" placeholder="Counted cash ₹" style="max-width:200px"><button class="btn pri" id="dcSave">Close day</button></div>
-      ${(() => { const d = S.dayClose.find(x => x.id === from); return d ? `<p class="hint">Closed: counted ${money(d.counted)}, difference ${money(d.counted - d.expected)}</p>` : ''; })()}` : ''}
+      <p class="num">Expected cash: <b>${v(h)}</b> <span class="hint">(cash sales ${v(n.modes.cash||0)} + ${_().udhaar} collected in cash ${v(c.cash||0)} − cash refunds ${v(b)}; add your opening cash)</span></p>
+      ${t===i?`<div class="row"><input id="dcCount" type="number" inputmode="decimal" placeholder="Counted cash ₹" style="max-width:200px"><button class="btn pri" id="dcSave">Close day</button></div>
+      ${(()=>{const m=a.dayClose.find($=>$.id===t);return m?`<p class="hint">Closed: counted ${v(m.counted)}, difference ${v(m.counted-m.expected)}</p>`:""})()}`:""}
     </div>
-    ${reg ? `<div class="card section"><h2>GST collected</h2><table><tr><th>Rate</th><th class="r">Taxable</th><th class="r">CGST</th><th class="r">SGST/UTGST</th><th class="r">IGST</th><th class="r">Cess</th></tr>
-      ${[...allByRate.values()].sort((a, b) => a.rate - b.rate).map(r => `<tr class="num"><td>${r.rate}%</td><td class="r">${money(r.taxable)}</td><td class="r">${money(r.cgst)}</td><td class="r">${money(r.sgst)}</td><td class="r">${money(r.igst)}</td><td class="r">${money(r.cess)}</td></tr>`).join('')}
-      <tr class="num"><th>Total</th><th class="r">${money(sum.taxable)}</th><th class="r">${money(sum.cgst)}</th><th class="r">${money(sum.sgst)}</th><th class="r">${money(sum.igst)}</th><th class="r">${money(sum.cess)}</th></tr></table>
+    ${y?`<div class="card section"><h2>GST collected</h2><table><tr><th>Rate</th><th class="r">Taxable</th><th class="r">CGST</th><th class="r">SGST/UTGST</th><th class="r">IGST</th><th class="r">Cess</th></tr>
+      ${[...I.values()].sort((m,$)=>m.rate-$.rate).map(m=>`<tr class="num"><td>${m.rate}%</td><td class="r">${v(m.taxable)}</td><td class="r">${v(m.cgst)}</td><td class="r">${v(m.sgst)}</td><td class="r">${v(m.igst)}</td><td class="r">${v(m.cess)}</td></tr>`).join("")}
+      <tr class="num"><th>Total</th><th class="r">${v(n.taxable)}</th><th class="r">${v(n.cgst)}</th><th class="r">${v(n.sgst)}</th><th class="r">${v(n.igst)}</th><th class="r">${v(n.cess)}</th></tr></table>
       <p class="hint">Before credit notes. GSTR-1 files below net the returns.</p>
-      <h3>${lockTag('gstr1')}Export for GST return (GSTR-1)</h3><p class="hint">CSV files in the GST offline tool format. Give them to your CA or import into the offline tool. Choose the full month first.</p>
-      <div class="row"><button class="btn sm" data-g="b2b">B2B</button><button class="btn sm" data-g="b2cl">B2CL</button><button class="btn sm" data-g="b2cs">B2CS</button><button class="btn sm" data-g="cdnr">Credit notes (CDNR)</button><button class="btn sm" data-g="hsn_b2b">HSN (B2B)</button><button class="btn sm" data-g="hsn_b2c">HSN (B2C)</button><button class="btn sm" data-g="docs">Documents issued</button></div></div>`
-      : `<div class="card section"><h2>Turnover</h2><p>Total sales ${money(sum.net)} for the period. ${S.settings.regime === 'composition' ? 'File CMP-08 quarterly and GSTR-4 yearly on this turnover.' : 'Keep an eye on the GST registration limit (₹40 lakh for goods in most states, ₹20 lakh in special category states).'}</p></div>`}
-    <div class="card section"><h2>Top items</h2><table><tr><th>Item</th><th class="r">Qty</th><th class="r">Sales</th></tr>${items.map(i => `<tr><td>${esc(i.name)}</td><td class="r num">${fmtQty(i.qty, i.unit)}</td><td class="r num">${money(i.total)}</td></tr>`).join('') || '<tr><td colspan="3" class="hint">No sales.</td></tr>'}</table></div>
-    <div class="card section"><div class="row"><h2 class="grow" style="margin:0">Bills</h2><button class="btn sm ghost" id="rReg">${lockTag('register')}Sales register CSV</button></div>
-      <div class="list" style="margin-top:10px">${[...sales.map(d => ({ k: 'invoice', d })), ...cns.map(d => ({ k: 'cn', d }))].sort((a, b) => b.d.at - a.d.at).slice(0, 200).map(r => receiptRow(r.d, r.k)).join('') || '<div class="empty">No bills in this period.</div>'}</div></div>`;
-  const setRange = (f, tt) => { S.range = { from: f, to: tt }; renderReports(); };
-  p.querySelectorAll('[data-rg]').forEach(b => b.onclick = () => {
-    if (b.dataset.rg !== 'today' && !can('reports')) return planModal('Monthly and custom-date reports');
-    const [y, mo] = today.split('-').map(Number);
-    if (b.dataset.rg === 'today') setRange(today, today);
-    if (b.dataset.rg === 'month') setRange(`${y}-${String(mo).padStart(2, '0')}-01`, today);
-    if (b.dataset.rg === 'lastmonth') { const ly = mo === 1 ? y - 1 : y, lm = mo === 1 ? 12 : mo - 1, last = new Date(ly, lm, 0).getDate(); setRange(`${ly}-${String(lm).padStart(2, '0')}-01`, `${ly}-${String(lm).padStart(2, '0')}-${last}`); }
-  });
-  $('#rFrom').onchange = $('#rTo').onchange = () => {
-    const f = $('#rFrom').value, tt = $('#rTo').value;
-    if (!can('reports') && (f !== today || tt !== today)) { $('#rFrom').value = from; $('#rTo').value = to; return planModal('Monthly and custom-date reports'); }
-    if (f && tt && f <= tt) setRange(f, tt);
-  };
-  wireReceiptRows(p);
-  p.querySelectorAll('[data-g]').forEach(b => b.onclick = requirePro('GSTR-1 files for your CA', () => { const g = C.gstr1(sales, cns, S.settings); download(`gstr1-${b.dataset.g}-${from}_to_${to}.csv`, g[b.dataset.g]); }));
-  $('#rReg').onclick = requirePro('Sales register (CSV)', () => download(`sales-register-${from}_to_${to}.csv`, C.toCsv(
-    ['Date', 'Document', 'Number', 'Status', 'Customer', 'Customer GSTIN', 'Place of supply', 'Taxable', 'CGST', 'SGST/UTGST', 'IGST', 'Cess', 'Round off', 'Total', 'Payment'],
-    [...sales.map(s => [C.gstDate(s.at), s.docType, s.number, s.status, s.customer?.name || '', s.customer?.gstin || '', C.stateLabel(s.bill.placeOfSupply), C.plain(s.bill.taxable), C.plain(s.bill.cgst), C.plain(s.bill.sgst), C.plain(s.bill.igst), C.plain(s.bill.cess), C.plain(s.bill.roundOff), C.plain(s.bill.grandTotal), s.payments.map(p => `${p.mode}:${C.plain(p.amountPaise)}`).join(' ')]),
-     ...cns.map(c => { const s = S.sales.find(x => x.id === c.invoiceId); return [C.gstDate(c.at), 'CREDIT NOTE', c.number, c.status, s?.customer?.name || '', s?.customer?.gstin || '', C.stateLabel(s?.bill.placeOfSupply), '-' + C.plain(c.totals.taxable), '-' + C.plain(c.totals.cgst), '-' + C.plain(c.totals.sgst), '-' + C.plain(c.totals.igst), '-' + C.plain(c.totals.cess), C.plain(-c.totals.roundOff), '-' + C.plain(c.totals.grandTotal), c.refundMode]; })])));
-  $('#dcSave')?.addEventListener('click', async () => {
-    const counted = C.parsePaise($('#dcCount').value); if (counted == null) return toast('Enter counted cash');
-    const rec = { id: from, at: Date.now(), expected: expectedCash, counted };
-    await db.put('dayClose', rec); S.dayClose = S.dayClose.filter(x => x.id !== from).concat(rec); renderReports();
-    toast(counted === expectedCash ? 'Day closed — cash matches' : `Day closed — difference ${money(counted - expectedCash)}`);
-  });
-}
-
-/* ================= settings ================= */
-function renderSettings() {
-  const p = $('#page-settings');
-  p.innerHTML = `<div class="settings-wrap">${settingsForm(S.settings)}<div id="sErr"></div>
+      <h3>${se("gstr1")}Export for GST return (GSTR-1)</h3><p class="hint">CSV files in the GST offline tool format. Give them to your CA or import into the offline tool. Choose the full month first.</p>
+      <div class="row"><button class="btn sm" data-g="b2b">B2B</button><button class="btn sm" data-g="b2cl">B2CL</button><button class="btn sm" data-g="b2cs">B2CS</button><button class="btn sm" data-g="cdnr">Credit notes (CDNR)</button><button class="btn sm" data-g="hsn_b2b">HSN (B2B)</button><button class="btn sm" data-g="hsn_b2c">HSN (B2C)</button><button class="btn sm" data-g="docs">Documents issued</button></div></div>`:`<div class="card section"><h2>Turnover</h2><p>Total sales ${v(n.net)} for the period. ${a.settings.regime==="composition"?"File CMP-08 quarterly and GSTR-4 yearly on this turnover.":"Keep an eye on the GST registration limit (₹40 lakh for goods in most states, ₹20 lakh in special category states)."}</p></div>`}
+    <div class="card section"><h2>Top items</h2><table><tr><th>Item</th><th class="r">Qty</th><th class="r">Sales</th></tr>${P.map(m=>`<tr><td>${d(m.name)}</td><td class="r num">${ae(m.qty,m.unit)}</td><td class="r num">${v(m.total)}</td></tr>`).join("")||'<tr><td colspan="3" class="hint">No sales.</td></tr>'}</table></div>
+    <div class="card section"><div class="row"><h2 class="grow" style="margin:0">Bills</h2><button class="btn sm ghost" id="rReg">${se("register")}Sales register CSV</button></div>
+      <div class="list" style="margin-top:10px">${[...s.map(m=>({k:"invoice",d:m})),...o.map(m=>({k:"cn",d:m}))].sort((m,$)=>$.d.at-m.d.at).slice(0,200).map(m=>We(m.d,m.k)).join("")||'<div class="empty">No bills in this period.</div>'}</div></div>`;const T=(m,$)=>{a.range={from:m,to:$},xe()};C.querySelectorAll("[data-rg]").forEach(m=>m.onclick=()=>{if(m.dataset.rg!=="today"&&!K("reports"))return Me("Monthly and custom-date reports");const[$,f]=e.split("-").map(Number);if(m.dataset.rg==="today"&&T(e,e),m.dataset.rg==="month"&&T(`${$}-${String(f).padStart(2,"0")}-01`,e),m.dataset.rg==="lastmonth"){const k=f===1?$-1:$,N=f===1?12:f-1,g=new Date(k,N,0).getDate();T(`${k}-${String(N).padStart(2,"0")}-01`,`${k}-${String(N).padStart(2,"0")}-${g}`)}}),r("#rFrom").onchange=r("#rTo").onchange=()=>{const m=r("#rFrom").value,$=r("#rTo").value;if(!K("reports")&&(m!==e||$!==e))return r("#rFrom").value=t,r("#rTo").value=i,Me("Monthly and custom-date reports");m&&$&&m<=$&&T(m,$)},ze(C),C.querySelectorAll("[data-g]").forEach(m=>m.onclick=re("GSTR-1 files for your CA",()=>{const $=p.gstr1(s,o,a.settings);Le(`gstr1-${m.dataset.g}-${t}_to_${i}.csv`,$[m.dataset.g])})),r("#rReg").onclick=re("Sales register (CSV)",()=>Le(`sales-register-${t}_to_${i}.csv`,p.toCsv(["Date","Document","Number","Status","Customer","Customer GSTIN","Place of supply","Taxable","CGST","SGST/UTGST","IGST","Cess","Round off","Total","Payment"],[...s.map(m=>[p.gstDate(m.at),m.docType,m.number,m.status,m.customer?.name||"",m.customer?.gstin||"",p.stateLabel(m.bill.placeOfSupply),p.plain(m.bill.taxable),p.plain(m.bill.cgst),p.plain(m.bill.sgst),p.plain(m.bill.igst),p.plain(m.bill.cess),p.plain(m.bill.roundOff),p.plain(m.bill.grandTotal),m.payments.map($=>`${$.mode}:${p.plain($.amountPaise)}`).join(" ")]),...o.map(m=>{const $=a.sales.find(f=>f.id===m.invoiceId);return[p.gstDate(m.at),"CREDIT NOTE",m.number,m.status,$?.customer?.name||"",$?.customer?.gstin||"",p.stateLabel($?.bill.placeOfSupply),"-"+p.plain(m.totals.taxable),"-"+p.plain(m.totals.cgst),"-"+p.plain(m.totals.sgst),"-"+p.plain(m.totals.igst),"-"+p.plain(m.totals.cess),p.plain(-m.totals.roundOff),"-"+p.plain(m.totals.grandTotal),m.refundMode]})]))),r("#dcSave")?.addEventListener("click",async()=>{const m=p.parsePaise(r("#dcCount").value);if(m==null)return w("Enter counted cash");const $={id:t,at:Date.now(),expected:h,counted:m};await A.put("dayClose",$),a.dayClose=a.dayClose.filter(f=>f.id!==t).concat($),xe(),w(m===h?"Day closed — cash matches":`Day closed — difference ${v(m-h)}`)})}function ka(){const e=r("#page-settings");e.innerHTML=`<div class="settings-wrap">${ta(a.settings)}<div id="sErr"></div>
     <button class="btn pri big" id="sSave" style="width:100%;margin-bottom:16px">Save settings</button>
-    ${Metal.settingsCard()}
+    ${L.settingsCard()}
     <div class="card section"><h2>On-screen keypad</h2>
-      <label>On-screen number keypad when ringing up a sale<select id="kpMode"><option value="auto"${(S.settings.keypad || 'auto') === 'auto' ? ' selected' : ''}>On tablets and PCs (phones use their own keyboard)</option><option value="on"${S.settings.keypad === 'on' ? ' selected' : ''}>Always, on phones too</option><option value="off"${S.settings.keypad === 'off' ? ' selected' : ''}>Off</option></select></label>
+      <label>On-screen number keypad when ringing up a sale<select id="kpMode"><option value="auto"${(a.settings.keypad||"auto")==="auto"?" selected":""}>On tablets and PCs (phones use their own keyboard)</option><option value="on"${a.settings.keypad==="on"?" selected":""}>Always, on phones too</option><option value="off"${a.settings.keypad==="off"?" selected":""}>Off</option></select></label>
       <p class="hint">In a pop-up (cut to size, payment), tapping a number box opens a small keypad you can drag by its top bar. The register's “Any size” panel has a keypad fixed in place. A real keyboard keeps working too.</p></div>
-    ${Sync.card()}${staffCard()}
-    ${gatewayCard()}
+    ${H.card()}${Kt()}
+    ${bt()}
     <div class="card section"><h2>Backup</h2><p class="hint">GST law requires you to keep bills and accounts for at least 6 years (72 months). Bills are never deleted in this app — export a backup every week and keep it safe (Google Drive, pen drive, email to yourself).</p>
       <div class="row"><button class="btn" id="bExp">Export backup</button><button class="btn ghost" id="bImp">Restore backup</button><input type="file" id="bFile" accept=".json,application/json" hidden></div>
-      <p class="hint">Last backup: ${esc(S.settings.lastBackup ? C.displayDateTime(S.settings.lastBackup) : 'never')}</p></div>
+      <p class="hint">Last backup: ${d(a.settings.lastBackup?p.displayDateTime(a.settings.lastBackup):"never")}</p></div>
     <div class="card section"><h2>Rules this app follows</h2><ul class="hint" style="padding-left:18px">
       <li>GST invoice fields (Rule 46), invoice series per financial year, ≤16 characters.</li>
       <li>CGST + SGST/UTGST within the state, IGST for delivery to another state.</li>
@@ -2231,110 +420,9 @@ function renderSettings() {
       <li>Returns through credit notes (s.34); cancelled bills stay in the series.</li>
       <li>Customer data kept only on this device, with consent for WhatsApp (DPDP Act).</li></ul>
       <p class="hint">This app helps with compliance but is not legal or tax advice. Confirm HSN codes, GST rates and filing with your CA.</p>
-      <p class="hint"><b>Independent app — not affiliated with, endorsed by or operated by the Government of India.</b></p></div></div>`;
-  wireSettingsForm(p);
-  wireGatewayCard(p);
-  Metal.wireSettings(p); Sync.wire(p); wireStaff(p);
-  $('#kpMode').onchange = async e => { S.settings.keypad = ['on', 'off'].includes(e.target.value) ? e.target.value : 'auto'; await db.kvSet('settings', S.settings); toast('Saved'); };
-  $('#sSave').onclick = async () => {
-    const { s, errs } = readSettingsForm(p, S.settings); s.gstChecked = true;
-    $('#sErr').innerHTML = errs.map(e => `<div class="alert bad">${esc(e)}</div>`).join('');
-    if (errs.length) return;
-    await db.kvSet('settings', s); S.settings = s; applyChrome(); toast('Settings saved');
-    await refreshClock(); $('#gwCard').outerHTML = gatewayCard(); wireGatewayCard(p);
-  };
-  $('#bExp').onclick = async () => { await backupNow(); renderSettings(); };
-  $('#bImp').onclick = () => $('#bFile').click();
-  $('#bFile').onchange = async e => {
-    const f = e.target.files[0]; if (!f) return;
-    if (!await confirmBox('Restore backup?', 'This replaces ALL data on this device with the backup file.', 'Restore', true)) return;
-    try { if (f.size > 200 * 1024 * 1024) throw new Error('file too large'); await db.importAll(JSON.parse(await f.text())); location.reload(); } catch (err) { toast('Restore failed: ' + err.message); }
-  };
-}
-
-/* ================= one-tap install of the web version (Chrome "Install app": no APK, no unknown-sources prompt) ================= */
-let installPrompt = null;
-const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
-addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; if (!NATIVE && !DESKTOP && !standalone()) $('#installBtn').hidden = false; });
-addEventListener('appinstalled', () => { installPrompt = null; $('#installBtn').hidden = true; toast('Installed — open it from your desktop or home screen'); if (S.page === 'more') go('more'); });
-async function installApp() {
-  if (installPrompt) {
-    installPrompt.prompt();
-    const { outcome } = await installPrompt.userChoice;
-    if (outcome === 'accepted') $('#installBtn').hidden = true;
-    installPrompt = null; return;
-  }
-  if (IOS) return modal('Add to Home Screen', `<p>Open this page in <b>Safari</b>, then:</p>
+      <p class="hint"><b>Independent app — not affiliated with, endorsed by or operated by the Government of India.</b></p></div></div>`,aa(e),ft(e),L.wireSettings(e),H.wire(e),Yt(e),r("#kpMode").onchange=async t=>{a.settings.keypad=["on","off"].includes(t.target.value)?t.target.value:"auto",await A.kvSet("settings",a.settings),w("Saved")},r("#sSave").onclick=async()=>{const{s:t,errs:i}=sa(e,a.settings);t.gstChecked=!0,r("#sErr").innerHTML=i.map(s=>`<div class="alert bad">${d(s)}</div>`).join(""),!i.length&&(await A.kvSet("settings",t),a.settings=t,ve(),w("Settings saved"),await ct(),r("#gwCard").outerHTML=bt(),ft(e))},r("#bExp").onclick=async()=>{await $t(),ka()},r("#bImp").onclick=()=>r("#bFile").click(),r("#bFile").onchange=async t=>{const i=t.target.files[0];if(i&&await J("Restore backup?","This replaces ALL data on this device with the backup file.","Restore",!0))try{if(i.size>200*1024*1024)throw new Error("file too large");await A.importAll(JSON.parse(await i.text())),location.reload()}catch(s){w("Restore failed: "+s.message)}}}let Pe=null;const Je=()=>matchMedia("(display-mode: standalone)").matches||navigator.standalone===!0;addEventListener("beforeinstallprompt",e=>{e.preventDefault(),Pe=e,!q&&!pe&&!Je()&&(r("#installBtn").hidden=!1)}),addEventListener("appinstalled",()=>{Pe=null,r("#installBtn").hidden=!0,w("Installed — open it from your desktop or home screen"),a.page==="more"&&B("more")});async function Sa(){if(Pe){Pe.prompt();const{outcome:e}=await Pe.userChoice;e==="accepted"&&(r("#installBtn").hidden=!0),Pe=null;return}if(ue)return R("Add to Home Screen",`<p>Open this page in <b>Safari</b>, then:</p>
     <ol><li>Tap the <b>Share</b> button (the square with an arrow pointing up).</li><li>Scroll down and tap <b>Add to Home Screen</b>.</li><li>Tap <b>Add</b>, then open <b>Atmanirbhar</b> from the new icon.</li></ol>
-    <p class="hint">Set up the shop in the Home Screen app, not here: the two keep separate data. Take a backup here first (More → Backup now) if you already made bills in Safari, and restore it there.</p>`, '<button class="btn pri" data-close>OK</button>');
-  if (/Macintosh/.test(navigator.userAgent) && /Safari/.test(navigator.userAgent) && !/Chrome|Chromium|Edg/.test(navigator.userAgent)) return modal('Install on this Mac', `<p>In Safari choose <b>File → Add to Dock</b>. The app then opens in its own window from the Dock and works without internet.</p>`, '<button class="btn pri" data-close>OK</button>');
-  // The browser has not offered its install box (already installed, or not Chrome / Edge): show the manual way.
-  modal('Install on this computer', `<p>Open this page in <b>Google Chrome</b> or <b>Microsoft Edge</b>, then:</p>
+    <p class="hint">Set up the shop in the Home Screen app, not here: the two keep separate data. Take a backup here first (More → Backup now) if you already made bills in Safari, and restore it there.</p>`,'<button class="btn pri" data-close>OK</button>');if(/Macintosh/.test(navigator.userAgent)&&/Safari/.test(navigator.userAgent)&&!/Chrome|Chromium|Edg/.test(navigator.userAgent))return R("Install on this Mac","<p>In Safari choose <b>File → Add to Dock</b>. The app then opens in its own window from the Dock and works without internet.</p>",'<button class="btn pri" data-close>OK</button>');R("Install on this computer",`<p>Open this page in <b>Google Chrome</b> or <b>Microsoft Edge</b>, then:</p>
     <ul><li><b>Chrome:</b> click the install icon at the right end of the address bar, or ⋮ menu → Cast, save and share → Install page as app.</li>
     <li><b>Edge:</b> ⋯ menu → Apps → Install this site as an app.</li></ul>
-    <p class="hint">The app then opens in its own window from the desktop or Start menu and works without internet. If it is already installed, open it from there. Your shop data stays in the browser you installed it from.</p>`,
-    '<button class="btn pri" data-close>OK</button>');
-}
-$('#installBtn').addEventListener('click', installApp);
-if (IOS && !standalone()) { $('#installBtn').hidden = false; $('#installBtn').textContent = '⬇ Add to Home Screen'; }
-// Ask the browser to keep the shop's data (not clear it when the device runs low on space).
-if (!NATIVE && navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-
-/* ================= Android back button: close popup → cart → go to Bill → minimise ================= */
-plugin('App')?.addListener('backButton', () => {
-  const top = $('#modalRoot').lastElementChild;
-  if (top) { if (top.guard) return top.guard().then(ok => ok && top.close()); return top.close ? top.close() : top.remove(); }
-  const cart = $('#cart');
-  if (cart?.classList.contains('open')) return cart.classList.remove('open');
-  if (S.settings && S.page !== 'bill') return go('bill');
-  plugin('App').minimizeApp();
-});
-
-/* ================= native feel: press ripple, sliding tab pill, screen transition ================= */
-const RIPPLE = '.btn,.pcard,.dept-key,.li,.quick button,.kp-keys button,.seg button,.cartbar,.cust-btn';
-const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-document.addEventListener('pointerdown', e => {
-  const el = e.target.closest(RIPPLE); if (!el || el.disabled || reduceMotion()) return;
-  const r = el.getBoundingClientRect(), d = Math.max(r.width, r.height) * 2.2, ink = document.createElement('span');
-  el.classList.add('rpl'); ink.className = 'rpl-ink';
-  ink.style.cssText = `width:${d}px;height:${d}px;left:${e.clientX - r.left - d / 2}px;top:${e.clientY - r.top - d / 2}px`;
-  el.appendChild(ink); setTimeout(() => ink.remove(), 600);
-}, { passive: true });
-function placePills(root = document) {
-  root.querySelectorAll('.seg').forEach(seg => {
-    const on = seg.querySelector('button.on'); let pill = seg.querySelector('.seg-pill');
-    if (!on) { pill?.remove(); return; }
-    if (!pill) { pill = document.createElement('span'); pill.className = 'seg-pill'; seg.prepend(pill); pill.style.transition = 'none'; }
-    const s = seg.getBoundingClientRect(), b = on.getBoundingClientRect();
-    if (!b.width) return;
-    pill.style.width = b.width + 'px'; pill.style.height = b.height + 'px';
-    pill.style.transform = `translate(${b.left - s.left - seg.clientLeft}px,${b.top - s.top - seg.clientTop}px)`;
-    requestAnimationFrame(() => { pill.style.transition = ''; });
-  });
-}
-// Keep the pill under the chosen tab whenever a screen re-renders or the window changes size.
-new MutationObserver(() => requestAnimationFrame(() => placePills())).observe(document.body, { childList: true, subtree: true });
-addEventListener('resize', () => placePills());
-
-/* ================= on-screen number keypad (movable) for ringing up a sale ================= */
-// The movable keypad opens when a number field is tapped in a pop-up while ringing up a sale (cut to size, weight, payment…).
-// The register's "Any size" panel has its own keypad fixed in the panel instead (see Metal.renderKeypad).
-// On narrow phones the phone's own number keyboard is used, unless the shop turns the keypad on in Settings.
-const padOn = () => !!S.settings && S.settings.keypad !== 'off' && (innerWidth >= 900 || S.settings.keypad === 'on');
-const padWanted = el => S.page === 'bill' && padOn() && !!el.closest('#modalRoot');
-const Numpad = initNumpad({ wanted: padWanted });
-
-/* ================= start ================= */
-if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
-// Screenshot/demo routes for store images: index.html?shots#home | #bill | #keypad | #cart | #upi | #invoice | #khata | #receipts | #reports
-async function shotRoute() {
-  if (!new URLSearchParams(location.search).has('shots') || !S.settings) return;
-  const r = location.hash.slice(1);
-  if (['home', 'khata', 'receipts', 'reports', 'items', 'more', 'settings'].includes(r)) return go(r);
-  if (r === 'depts') { S.billMode = 'depts'; return go('bill'); }
-  if (r === 'keypad') { S.billMode = 'keypad'; S.kp = { amt: '250', qty: 1, rate: 5 }; return go('bill'); }
-  if (r === 'bill' || r === 'cart' || r === 'upi') { S.billMode = 'items'; go('bill'); if (r !== 'bill') $('#cart').classList.add('open'); }
-  if (r === 'upi') { openPayment(); $('.paygrid [data-mode="upi"]').click(); }
-  if (r === 'invoice') showInvoice(S.sales[0], true);
-}
-boot().then(shotRoute).catch(err => { document.body.innerHTML = `<pre style="padding:20px">Could not start: ${esc(err.message)}</pre>`; });
+    <p class="hint">The app then opens in its own window from the desktop or Start menu and works without internet. If it is already installed, open it from there. Your shop data stays in the browser you installed it from.</p>`,'<button class="btn pri" data-close>OK</button>')}r("#installBtn").addEventListener("click",Sa),ue&&!Je()&&(r("#installBtn").hidden=!1,r("#installBtn").textContent="⬇ Add to Home Screen"),!q&&navigator.storage?.persist&&navigator.storage.persist().catch(()=>{}),F("App")?.addListener("backButton",()=>{const e=r("#modalRoot").lastElementChild;if(e)return e.guard?e.guard().then(i=>i&&e.close()):e.close?e.close():e.remove();const t=r("#cart");if(t?.classList.contains("open"))return t.classList.remove("open");if(a.settings&&a.page!=="bill")return B("bill");F("App").minimizeApp()});const Ms=".btn,.pcard,.dept-key,.li,.quick button,.kp-keys button,.seg button,.cartbar,.cust-btn",Es=()=>matchMedia("(prefers-reduced-motion: reduce)").matches;document.addEventListener("pointerdown",e=>{const t=e.target.closest(Ms);if(!t||t.disabled||Es())return;const i=t.getBoundingClientRect(),s=Math.max(i.width,i.height)*2.2,o=document.createElement("span");t.classList.add("rpl"),o.className="rpl-ink",o.style.cssText=`width:${s}px;height:${s}px;left:${e.clientX-i.left-s/2}px;top:${e.clientY-i.top-s/2}px`,t.appendChild(o),setTimeout(()=>o.remove(),600)},{passive:!0});function Ta(e=document){e.querySelectorAll(".seg").forEach(t=>{const i=t.querySelector("button.on");let s=t.querySelector(".seg-pill");if(!i){s?.remove();return}s||(s=document.createElement("span"),s.className="seg-pill",t.prepend(s),s.style.transition="none");const o=t.getBoundingClientRect(),n=i.getBoundingClientRect();n.width&&(s.style.width=n.width+"px",s.style.height=n.height+"px",s.style.transform=`translate(${n.left-o.left-t.clientLeft}px,${n.top-o.top-t.clientTop}px)`,requestAnimationFrame(()=>{s.style.transition=""}))})}new MutationObserver(()=>requestAnimationFrame(()=>Ta())).observe(document.body,{childList:!0,subtree:!0}),addEventListener("resize",()=>Ta());const Pa=()=>!!a.settings&&a.settings.keypad!=="off"&&(innerWidth>=900||a.settings.keypad==="on"),Ds=e=>a.page==="bill"&&Pa()&&!!e.closest("#modalRoot"),Ks=Da({wanted:Ds});"serviceWorker"in navigator&&location.protocol.startsWith("http")&&navigator.serviceWorker.register("sw.js").catch(()=>{});async function xs(){if(!new URLSearchParams(location.search).has("shots")||!a.settings)return;const e=location.hash.slice(1);if(["home","khata","receipts","reports","items","more","settings"].includes(e))return B(e);if(e==="depts")return a.billMode="depts",B("bill");if(e==="keypad")return a.billMode="keypad",a.kp={amt:"250",qty:1,rate:5},B("bill");(e==="bill"||e==="cart"||e==="upi")&&(a.billMode="items",B("bill"),e!=="bill"&&r("#cart").classList.add("open")),e==="upi"&&(Ct(),r('.paygrid [data-mode="upi"]').click()),e==="invoice"&&Lt(a.sales[0],!0)}ns().then(xs).catch(e=>{document.body.innerHTML=`<pre style="padding:20px">Could not start: ${d(e.message)}</pre>`});
